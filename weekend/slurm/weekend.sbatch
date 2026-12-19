@@ -21,4 +21,5 @@ export HF_HOME=${HF_HOME:-$SCRATCH/hf}
 export HF_HUB_OFFLINE=1
 export PY="$PWD/.venv/bin/python"
 export PATH="$PWD/.venv/bin:$PATH"
+./preflight.sh
 ./run_all.sh

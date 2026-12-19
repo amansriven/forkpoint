@@ -59,6 +59,7 @@ Results go to `weekend/results/`. The verdict is in `summary.md`, and `python3 w
 
 | File | What it does |
 |---|---|
+| `preflight.sh` | Run first by the sbatch job: checks for an H100, vllm and lmcache, the downloaded weights, the data files and disk space, and stops with a clear message if any is missing |
 | `make_prompts.py` | Builds the prompts as token ids, so tokenization can't differ between runs |
 | `run_replay.py` | Runs A, A_inv, B, C and D; one process per run, because invariant mode is fixed at import |
 | `run_resume.py`, `run_e.sh` | Run E, including starting, killing and restarting the LMCache server |

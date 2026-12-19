@@ -24,7 +24,8 @@ Rules (from memory: autonomous-loop-rules):
   - Result (2026-12-19): ran OK, reproducible; shared prefix 1,508 tokens, user parts ≤ 1,136, long context 31,839. Added a shared-prefix assert. Details in NOTES.md.
 - [x] 6. Add an end-to-end analyze test: build a fake `results/` folder with files in the exact format `run_replay.py` and `run_resume.py` write, run `analyze.py` on it, and check `summary.md`. Catches format drift between writers and reader.
   - Result (2026-12-19): added `weekend/test_e2e.py` (fake vllm module, real writers, real analyze; expects Go, 2 D mismatches). Passes in 2s; renaming a writer field makes it fail. Added `FORKPOINT_DATA` override to common.py.
-- [ ] 7. Write `weekend/preflight.sh`, run first in the sbatch job: GPU present and its type, free disk on `$SCRATCH` for weights and the LMCache disk tier, `HF_HOME` has Qwen3-8B, the data files exist. Fails fast with a clear message.
+- [x] 7. Write `weekend/preflight.sh`, run first in the sbatch job: GPU present and its type, free disk on `$SCRATCH` for weights and the LMCache disk tier, `HF_HOME` has Qwen3-8B, the data files exist. Fails fast with a clear message.
+  - Result (2026-12-19): added `weekend/preflight.sh` (GPU compute capability ≥ 9.0, vllm+lmcache, weights, data, ≥ 10 GiB for the L2 tier), called before run_all.sh in the sbatch. Each check tested with fake tools on the Mac.
 - [ ] 8. Estimate GPU hours for the smoke and full runs from the settings in `common.py` and write them, with the reasoning, into `weekend/NOTES.md`, so the sbatch `--time` lines can be checked.
 
 ## Needs the user
