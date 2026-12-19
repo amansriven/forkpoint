@@ -1,0 +1,123 @@
+# forkpoint: build plan
+
+## Goal
+
+Build an LLM inference server where every generation is a saved session. You can return to any token, fork it, change one thing and continue, and the session survives a crash. Ledger is the first user.
+
+The budget is one weekend test, then seven weeks at 10 to 12 hours a week. Nothing gets built until the weekend test passes.
+
+**Done means all four of these hold:**
+
+- Forking a 32,000-token session reprocesses none of the shared context.
+- An unchanged fork produces the same tokens as the original, even under load.
+- Killing the server loses no acknowledged tokens.
+- Ledger can fork a failed agent run, change a tool result and compare the two outcomes.
+
+**The pieces already exist separately.** vLLM has a beta [batch-invariant mode](https://docs.vllm.ai/en/latest/features/batch_invariance/), which makes output independent of what else is in the batch. An open [vLLM-Omni pull request](https://github.com/vllm-project/vllm-omni/pull/4909) adds copy-on-write forking for a diffusion cache. The claim to prove is that forking, durability and exact replay work together in one server built for debugging agents.
+
+## Weekend test: go or no-go
+
+Run vLLM as it ships and look for a gap worth filling. Use Qwen3-8B on one A100 or H100, with fixed seeds and 200 prompts.
+
+| Run | Setup | What it shows |
+|---|---|---|
+| A | One request at a time | The reference output |
+| B | 32 at once, invariant mode off | How often normal serving diverges |
+| C | 32 at once, invariant mode on | What the mode fixes, and its speed cost |
+| D | Run C plus prefix-cache hits and a cache small enough to force preemption | Whether exactness holds under pressure; the vLLM docs don't say |
+| E | Resume a 32,000-token context: cached, cold, and after a restart | What losing a session costs |
+
+Record the share of replays that differ from run A, the position of the first different token, tokens per second, and time to first token.
+
+**Go if at least two of these are true:**
+
+- Run D has any mismatches.
+- Invariant mode costs more than 20% of throughput (C against B).
+- Resuming after a restart takes at least 5 times as long as a cached resume, including with a disk-backed cache such as LMCache.
+
+If fewer than two are true, stop and write up the measurements as a short post. The thresholds are judgment calls, so change them before you see results, not after.
+
+## Milestones
+
+The project is showable from the end of week 3.
+
+### Weeks 1–2: core engine
+
+- [ ] Load Qwen3-0.6B in PyTorch and match HuggingFace greedy output token for token
+- [ ] Write the block allocator with reference counts, and a block table per session
+- [ ] Write the scheduler: requests join and leave the batch at every step
+- [ ] Add a streaming HTTP API
+- [ ] **Exit test:** 32 mixed-length requests at once all match their solo output on the test prompts
+
+### Week 3: forking (first showable version)
+
+- [ ] Fork by copying the block table and raising reference counts
+- [ ] Copy a partly filled block only when a branch first writes to it
+- [ ] Connect Ledger: fork a failed run, change one tool result, compare outcomes
+- [ ] **Exit test:** 20 branches from one 32,000-token session store the shared prefix once
+
+### Week 4: durability
+
+- [ ] Log every token to disk before sending it to the client
+- [ ] Write cache blocks to SSD in the background, with checksums
+- [ ] On restart, load saved blocks and recompute any that are missing
+- [ ] **Exit test:** 1,000 random `SIGKILL`s, zero acknowledged tokens lost
+
+### Weeks 5–6: exact replay
+
+- [ ] Make sampling depend only on the session's seed and token position
+- [ ] Swap in batch-invariant matrix multiply and attention, using vLLM's as the reference
+- [ ] Make a block computed in one pass identical to one built token by token
+- [ ] **Exit test:** 10,000 replays under load, zero mismatches
+
+### Week 7: benchmarks and release
+
+- [ ] Run the benchmarks on Qwen3-8B
+- [ ] Write the README around one demo: rewinding a failed agent run
+- [ ] Publish the design doc, raw results and a short write-up
+- [ ] **Exit test:** one command reproduces every published number
+
+## Design decisions
+
+**The token log is the truth, and the cache is disposable.** Tokens are tiny, so each one can be safely on disk before the client sees it. Qwen3-8B's cache takes about 144 KiB per token, or 4.4 GiB for a 32,000-token session. Saving it in the background keeps generation fast, and a lost block can be recomputed from the log.
+
+**Cache blocks go in plain append-only files, not Talus.** A 16-token block is about 2.25 MiB, and an LSM tree would keep rewriting it during compaction. Talus can hold the session index: which session owns which block, and where it sits on disk.
+
+**Forks must never see discarded text.** A [2026 paper](https://arxiv.org/pdf/2608.15939) found that when a session keeps its old cache after a rollback, the model still acts on the deleted branch. This happened in 25 of 45 test cases, even through LangGraph's own time-travel feature. vLLM and SGLang avoid it by matching the cache to the request text. This design keeps session handles, so it needs an explicit test for the bug.
+
+**Python first.** Write the scheduler and cache manager in Python and PyTorch. Move a part to C++ only if profiling shows it is the bottleneck.
+
+### API
+
+| Call | What it does |
+|---|---|
+| `POST /sessions` | Start a session with a prompt, seed and sampling settings |
+| `POST /sessions/{id}/generate` | Continue it and stream tokens |
+| `POST /sessions/{id}/fork` | Branch at a token, with optional replacement text |
+| `POST /sessions/{id}/replay` | Regenerate from a token and report the first mismatch |
+| `GET /sessions/{id}/tree` | List its branches and where each one split |
+
+## Benchmarks
+
+Every number is measured against vLLM and SGLang on the same GPU, model and prompts, with their prefix caching turned on.
+
+| Measure | Compared with | Target |
+|---|---|---|
+| Time to first token after forking at 32,000 tokens | vLLM and SGLang with the prefix cached | No slower |
+| Resume time after a restart | vLLM cold, and vLLM with LMCache | Faster than both |
+| Replay mismatches under load | vLLM with invariant mode on and off | 0 in 10,000 |
+| Acknowledged tokens lost across 1,000 kills | None; a pass/fail check | 0 |
+| Throughput at 32 concurrent requests | vLLM with invariant mode on | At least 50% |
+
+The throughput target is low on purpose. A seven-week Python engine won't match vLLM, so report the gap and explain where it comes from.
+
+## Scope and stop rules
+
+**Leave out:** multiple GPUs, quantization, speculative decoding, swapping to CPU memory, a web interface, and any second model family.
+
+| Risk | What to do |
+|---|---|
+| The core engine isn't correct by the end of week 2 | Stop. The rest depends on it |
+| Exact replay still fails after week 6 | Guarantee it for one GPU type and fixed settings, and publish the remaining mismatch rate |
+| GPU queues are long | Develop on Qwen3-0.6B on any free GPU; save H100 time for final runs |
+| Someone ships the same thing first | Compare against it directly, then focus on the Ledger debugging use case |
