@@ -12,7 +12,8 @@ Rules (from memory: autonomous-loop-rules):
 
 - [x] 1. Run `python3 -m unittest weekend/test_analyze.py` and `python3 -m py_compile weekend/*.py`. Fix any failure.
   - Result (2026-12-19): 8/8 tests pass, all 7 scripts compile. Nothing to fix.
-- [ ] 2. Lint the shell scripts (`run_all.sh`, `run_e.sh`, `setup.sh`, `slurm/weekend.sbatch`) with shellcheck via `uvx shellcheck-py` and the Python with `uvx ruff check`. Fix real bugs only, not style.
+- [x] 2. Lint the shell scripts (`run_all.sh`, `run_e.sh`, `setup.sh`, `slurm/weekend.sbatch`) with shellcheck via `uvx shellcheck-py` and the Python with `uvx ruff check`. Fix real bugs only, not style.
+  - Result (2026-12-19): shellcheck clean on all 4 scripts. ruff: 13 findings, none bugs (11 style; implicit concat in analyze.py:158 and broad except in common.py:101 are deliberate). No changes.
 - [ ] 3. Check every vLLM API the harness uses against current vLLM docs (Context7): `VLLM_BATCH_INVARIANT`, `LLM(...)` arguments, `TokensPrompt`, the preemption metric name read by `metric()`, `SamplingParams(seed=...)`. Write findings to `weekend/NOTES.md`; fix clear mismatches.
 - [ ] 4. Same for LMCache: `KVTransferConfig(kv_connector="LMCacheMPConnector", ...)`, the server command in `run_e.sh`, and `LMCACHE_L2_ADAPTER`. Add findings to `weekend/NOTES.md`.
 - [ ] 5. Dry-run `make_prompts.py` on the Mac in a throwaway venv (tokenizer and Dolly only, no weights). Check that every prompt starts with exactly 1,500 shared tokens, user parts are ≤ 2,000 tokens, and the long context is exactly 32,000. Add a check for these to the script if it lacks one.
