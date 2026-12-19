@@ -1,0 +1,25 @@
+# Loop backlog (unattended work on forkpoint)
+
+Rules (from memory: autonomous-loop-rules):
+- Prep for the weekend test only. No engine code (weeks 1–2 onward) until the weekend test returns Go.
+- Work on the local `claude/auto` branch. Commit each finished item. Never `git push`, never touch `main`.
+- Never edit `weekend/thresholds.toml`: the thresholds are locked before results exist.
+- Do one item per iteration, top first. Tick it, add a one-line result under it, commit.
+- If an item needs the GPU cluster, a decision by the user, or a secret, move it to "Needs the user" and go on.
+- When no unticked item is left, stop the loop. Do not invent new work.
+
+## Queue
+
+- [ ] 1. Run `python3 -m unittest weekend/test_analyze.py` and `python3 -m py_compile weekend/*.py`. Fix any failure.
+- [ ] 2. Lint the shell scripts (`run_all.sh`, `run_e.sh`, `setup.sh`, `slurm/weekend.sbatch`) with shellcheck via `uvx shellcheck-py` and the Python with `uvx ruff check`. Fix real bugs only, not style.
+- [ ] 3. Check every vLLM API the harness uses against current vLLM docs (Context7): `VLLM_BATCH_INVARIANT`, `LLM(...)` arguments, `TokensPrompt`, the preemption metric name read by `metric()`, `SamplingParams(seed=...)`. Write findings to `weekend/NOTES.md`; fix clear mismatches.
+- [ ] 4. Same for LMCache: `KVTransferConfig(kv_connector="LMCacheMPConnector", ...)`, the server command in `run_e.sh`, and `LMCACHE_L2_ADAPTER`. Add findings to `weekend/NOTES.md`.
+- [ ] 5. Dry-run `make_prompts.py` on the Mac in a throwaway venv (tokenizer and Dolly only, no weights). Check that every prompt starts with exactly 1,500 shared tokens, user parts are ≤ 2,000 tokens, and the long context is exactly 32,000. Add a check for these to the script if it lacks one.
+- [ ] 6. Add an end-to-end analyze test: build a fake `results/` folder with files in the exact format `run_replay.py` and `run_resume.py` write, run `analyze.py` on it, and check `summary.md`. Catches format drift between writers and reader.
+- [ ] 7. Write `weekend/preflight.sh`, run first in the sbatch job: GPU present and its type, free disk on `$SCRATCH` for weights and the LMCache disk tier, `HF_HOME` has Qwen3-8B, the data files exist. Fails fast with a clear message.
+- [ ] 8. Estimate GPU hours for the smoke and full runs from the settings in `common.py` and write them, with the reasoning, into `weekend/NOTES.md`, so the sbatch `--time` lines can be checked.
+
+## Needs the user
+
+- Fill in the `#SBATCH` partition and account lines for Grace or ACES.
+- Run the smoke test, then the full run, on the cluster.
