@@ -26,9 +26,10 @@ Rules (from memory: autonomous-loop-rules):
   - Result (2026-12-19): added `weekend/test_e2e.py` (fake vllm module, real writers, real analyze; expects Go, 2 D mismatches). Passes in 2s; renaming a writer field makes it fail. Added `FORKPOINT_DATA` override to common.py.
 - [x] 7. Write `weekend/preflight.sh`, run first in the sbatch job: GPU present and its type, free disk on `$SCRATCH` for weights and the LMCache disk tier, `HF_HOME` has Qwen3-8B, the data files exist. Fails fast with a clear message.
   - Result (2026-12-19): added `weekend/preflight.sh` (GPU compute capability ≥ 9.0, vllm+lmcache, weights, data, ≥ 10 GiB for the L2 tier), called before run_all.sh in the sbatch. Each check tested with fake tools on the Mac.
-- [ ] 8. Estimate GPU hours for the smoke and full runs from the settings in `common.py` and write them, with the reasoning, into `weekend/NOTES.md`, so the sbatch `--time` lines can be checked.
+- [x] 8. Estimate GPU hours for the smoke and full runs from the settings in `common.py` and write them, with the reasoning, into `weekend/NOTES.md`, so the sbatch `--time` lines can be checked.
+  - Result (2026-12-19): full run about 1 to 1.5 GPU-hours (8 h limit is ample); smoke 25 to 50 min, so suggest `--time=01:30:00`. Details in NOTES.md.
 
 ## Needs the user
 
 - Fill in the `#SBATCH` partition and account lines for ACES.
-- Run the smoke test, then the full run, on the cluster.
+- Run the smoke test (suggest `--time=01:30:00`), then the full run, on the cluster.

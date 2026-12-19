@@ -24,3 +24,17 @@
 - Long context: 31,839 tokens. It sits a little under 32,000 because truncating and re-encoding loses tokens, and that is within the script's tolerance of 500.
 - Rerunning produces the same sha256 values: prompts.jsonl `a95c84fb…`, long_context.json `8feacf13…`. The cluster run should match unless the tokenizer or Dolly revision changed.
 - Added an assert that all prompts share at least `SHARED_PREFIX_TOKENS` leading tokens, and the script now prints the shared prefix length.
+
+## GPU-hours estimate (2026-12-19, one H100 80 GB, from the settings in common.py)
+
+These are rough estimates from first principles, not measurements. The smoke test will give the real numbers.
+
+- **Engine starts**: 9 in all (5 replay runs, then 4 in run E: local, store and two loads). Each one loads 16 GB of bf16 weights and builds CUDA graphs: about 2 to 3 minutes, or up to about 5 minutes on a first start before the compile cache is warm. That's **20 to 45 minutes**, and it doesn't shrink in the smoke test.
+- **Output**: at most 200 prompts × 512 tokens, so 102,400 tokens per replay run. The prompts are about 1,536 tokens, so prefill is minor.
+  - **A** (one at a time): decoding one sequence is memory-bound, about 16 GB / 3.35 TB/s ≈ 5 ms a token, or about 150 to 200 tokens/s. That's **about 10 minutes**.
+  - **A_inv**: invariant kernels are slower, assumed 1.5 to 3 times. That's **15 to 30 minutes**.
+  - **B, C, D** (32 at once): thousands of tokens/s, so a few minutes each. D also recomputes preempted requests. That's **5 to 10 minutes** for the three together.
+- **Run E** apart from engine starts: six 32,000-token prefills of about 2 to 4 s each, plus the 30 s settle after storing. That's **2 to 3 minutes**.
+- **Full run: about 1 to 1.5 GPU-hours.** The README's "4 to 6 hours" is conservative, and `--time=08:00:00` leaves plenty of margin.
+- **Smoke run** (8 prompts per replay run, run E at full size): almost all engine starts, so **25 to 50 minutes**. `--time=01:00:00` could be tight on a first start with a cold compile cache. **Suggestion: submit the smoke test with `--time=01:30:00`.**
+- If run A turns out much slower than 150 tokens/s, the full-run time scales with it. The smoke test's tokens/s in `A.json` shows this within minutes.
