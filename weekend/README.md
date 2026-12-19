@@ -45,7 +45,7 @@ SMOKE=1 sbatch --time=01:00:00 weekend/slurm/weekend.sbatch
 sbatch weekend/slurm/weekend.sbatch
 ```
 
-Check the `#SBATCH` lines in `weekend/slurm/weekend.sbatch` first: the partition, your account. It targets ACES (H100), because invariant mode needs an H100-class GPU; see NOTES.md.
+Check the `#SBATCH` lines in `weekend/slurm/weekend.sbatch` first: the partition and your account. The job targets ACES (H100), because invariant mode needs an H100-class GPU; see NOTES.md.
 
 Results go to `weekend/results/`. The verdict is in `summary.md`, and `python3 weekend/analyze.py` redoes it from the raw files.
 
