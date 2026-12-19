@@ -2,7 +2,7 @@
 
 Before building anything, measure where stock vLLM falls short. If it doesn't fall short enough, forkpoint isn't worth building. The reasoning is in [plan.md](../plan.md#weekend-test-go-or-no-go); the go/no-go thresholds are locked in [thresholds.toml](thresholds.toml) before any results exist.
 
-The setup is Qwen3-8B on one A100 or H100, with 200 prompts and a fixed seed for each prompt.
+The setup is Qwen3-8B on one H100 (ACES), with 200 prompts and a fixed seed for each prompt.
 
 ## Runs
 
@@ -45,7 +45,7 @@ SMOKE=1 sbatch --time=01:00:00 weekend/slurm/weekend.sbatch
 sbatch weekend/slurm/weekend.sbatch
 ```
 
-Check the `#SBATCH` lines in `weekend/slurm/weekend.sbatch` first: the partition, your account, and `gpu:h100:1` instead of `gpu:a100:1` on ACES.
+Check the `#SBATCH` lines in `weekend/slurm/weekend.sbatch` first: the partition, your account. It targets ACES (H100), because invariant mode needs an H100-class GPU; see NOTES.md.
 
 Results go to `weekend/results/`. The verdict is in `summary.md`, and `python3 weekend/analyze.py` redoes it from the raw files.
 

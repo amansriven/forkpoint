@@ -27,6 +27,5 @@ Rules (from memory: autonomous-loop-rules):
 
 ## Needs the user
 
-- Pick ACES H100 over Grace A100: vLLM docs say invariant mode needs compute capability 9.0+ (see weekend/NOTES.md).
-- Fill in the `#SBATCH` partition and account lines for Grace or ACES.
+- Fill in the `#SBATCH` partition and account lines for ACES.
 - Run the smoke test, then the full run, on the cluster.
