@@ -8,3 +8,11 @@
 - **`TokensPrompt`**: the docs list it under `vllm` and `vllm.inputs.llm`. Changed both imports to `from vllm import TokensPrompt`, which has been stable for many versions.
 - **`SamplingParams(seed=...)`, `max_num_seqs`, `enable_prefix_caching`, `max_model_len`**: unchanged.
 - **`num_gpu_blocks_override`**: not found in the docs search. It is a long-standing CacheConfig field, but the smoke test should confirm that run D's log shows 400 GPU blocks.
+
+## LMCache check (2026-12-19, against LMCache's dev docs)
+
+- **Connector**: `LMCacheMPConnector` with `kv_connector_module_path="lmcache.integration.vllm.lmcache_mp_connector"` and `kv_role="kv_both"` matches the docs. The module path is required on vLLM 0.20 or later. Without it, vLLM may silently fall back to its bundled connector, which speaks an older protocol. `lmcache.mp.host` and `lmcache.mp.port` are the right keys, and the default port is 5555.
+- **Server flags**: `lmcache server --host --port --l1-size-gb --eviction-policy LRU --l2-adapter '<json>'` matches the docs.
+- **Fixed: `"shared": true` added to the default fs L2 adapter in `run_e.sh`.** The docs list it as what enables persistence across restarts. Without it, the full-restart resume might not reload from disk. That would make the restart look slow and bias criterion 3 toward Go.
+- **Caveat, not fixed**: after a server restart, the L2 files are probably still in the OS page cache, so the "disk" reload is faster than it would be after a real machine crash. That makes criterion 3 harder to pass, so it errs toward No-go. The fs adapter has a `"use_odirect": true` option to bypass the page cache. Try it through `LMCACHE_L2_ADAPTER` if you want the stricter measurement.
+- **Smoke-test check**: `lmcache_server_restarted.log` should show L2 hits on the full-restart load.
