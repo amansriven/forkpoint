@@ -16,3 +16,11 @@
 - **Fixed: `"shared": true` added to the default fs L2 adapter in `run_e.sh`.** The docs list it as what enables persistence across restarts. Without it, the full-restart resume might not reload from disk. That would make the restart look slow and bias criterion 3 toward Go.
 - **Caveat, not fixed**: after a server restart, the L2 files are probably still in the OS page cache, so the "disk" reload is faster than it would be after a real machine crash. That makes criterion 3 harder to pass, so it errs toward No-go. The fs adapter has a `"use_odirect": true` option to bypass the page cache. Try it through `LMCACHE_L2_ADAPTER` if you want the stricter measurement.
 - **Smoke-test check**: `lmcache_server_restarted.log` should show L2 hits on the full-restart load.
+
+## make_prompts.py dry run (2026-12-19, Mac, tokenizer and Dolly only)
+
+- 200 prompts, 1,521 to 2,644 tokens (median 1,536). They all share the first 1,508 tokens: the 1,500-token system message plus template tokens, which is 94 full 16-token blocks for run D to hit.
+- User parts after the prefix: median 28 tokens, 90th percentile 271, max 1,136, so all are under the 2,000 cap. Most prompts are short questions, so the work is dominated by the shared prefix and the up-to-512-token outputs.
+- Long context: 31,839 tokens. It sits a little under 32,000 because truncating and re-encoding loses tokens, and that is within the script's tolerance of 500.
+- Rerunning produces the same sha256 values: prompts.jsonl `a95c84fb…`, long_context.json `8feacf13…`. The cluster run should match unless the tokenizer or Dolly revision changed.
+- Added an assert that all prompts share at least `SHARED_PREFIX_TOKENS` leading tokens, and the script now prints the shared prefix length.
