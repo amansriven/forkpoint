@@ -1,0 +1,118 @@
+"""Replay runs A to D: generate the same 200 prompts under different settings.
+
+    python weekend/run_replay.py --run A
+
+Each run is its own process, because VLLM_BATCH_INVARIANT must be set before
+vLLM is imported. Writes results/<run>.jsonl (the tokens) and
+results/<run>.json (timing, counters, versions).
+
+Batch-invariant kernels are different kernels, so they can change the output
+even at batch size 1. Runs C and D are therefore compared with A_inv (batch
+size 1, invariant mode on), not with A.
+"""
+
+import argparse
+import os
+import sys
+import time
+
+RUNS = {
+    "A": dict(max_num_seqs=1, invariant=False, prefix_cache=False, small_cache=False,
+              note="one at a time: reference for B"),
+    "A_inv": dict(max_num_seqs=1, invariant=True, prefix_cache=False, small_cache=False,
+                  note="one at a time, invariant mode on: reference for C and D"),
+    "B": dict(max_num_seqs=32, invariant=False, prefix_cache=False, small_cache=False,
+              note="32 at once, invariant mode off"),
+    "C": dict(max_num_seqs=32, invariant=True, prefix_cache=False, small_cache=False,
+              note="32 at once, invariant mode on"),
+    "D": dict(max_num_seqs=32, invariant=True, prefix_cache=True, small_cache=True,
+              note="run C plus prefix-cache hits and a cache small enough to force preemption"),
+}
+
+# Run D's KV cache, in 16-token blocks. 32 typical requests need about 1,500
+# blocks even with the shared prefix stored once, so 400 forces preemption. It
+# must still hold one full-length request: REPLAY_MAX_MODEL_LEN / 16 = 256.
+SMALL_CACHE_BLOCKS = 400
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", required=True, choices=RUNS)
+    ap.add_argument("--limit", type=int, help="first N prompts only, for a smoke test")
+    ap.add_argument("--small-cache-blocks", type=int, default=SMALL_CACHE_BLOCKS)
+    args = ap.parse_args()
+    cfg = RUNS[args.run]
+
+    # Must happen before vLLM is imported.
+    os.environ["VLLM_BATCH_INVARIANT"] = "1" if cfg["invariant"] else "0"
+
+    from vllm import LLM
+    from vllm.inputs import TokensPrompt
+
+    from common import (
+        MODEL, REPLAY_MAX_MODEL_LEN, RESULTS, environment, load_prompts, metric,
+        read_metrics, sampling_params, write_json,
+    )
+
+    prompts = load_prompts()[: args.limit]
+    engine_args = dict(
+        model=MODEL,
+        max_model_len=REPLAY_MAX_MODEL_LEN,
+        max_num_seqs=cfg["max_num_seqs"],
+        enable_prefix_caching=cfg["prefix_cache"],
+        disable_log_stats=False,
+    )
+    if cfg["small_cache"]:
+        engine_args["num_gpu_blocks_override"] = args.small_cache_blocks
+
+    t0 = time.perf_counter()
+    llm = LLM(**engine_args)
+    boot_s = time.perf_counter() - t0
+
+    inputs = [TokensPrompt(prompt_token_ids=p["prompt_token_ids"]) for p in prompts]
+    params = [sampling_params(p["id"]) for p in prompts]
+
+    t0 = time.perf_counter()
+    outputs = llm.generate(inputs, params)
+    wall_s = time.perf_counter() - t0
+
+    rows = []
+    for p, out in zip(prompts, outputs):
+        c = out.outputs[0]
+        rows.append({"id": p["id"], "token_ids": list(c.token_ids), "finish_reason": c.finish_reason})
+
+    metrics = read_metrics(llm)
+    out_tokens = sum(len(r["token_ids"]) for r in rows)
+    summary = {
+        "run": args.run,
+        **cfg,
+        "engine_args": engine_args,
+        "num_prompts": len(rows),
+        "boot_s": boot_s,
+        "wall_s": wall_s,
+        "output_tokens": out_tokens,
+        "tokens_per_s": out_tokens / wall_s,
+        "preemptions": metric(metrics, "preempt"),
+        "prefix_cache_hits": metric(metrics, "prefix_cache_hits"),
+        "prefix_cache_queries": metric(metrics, "prefix_cache_queries"),
+        "metrics": metrics,
+        "env": environment(),
+    }
+
+    import json
+
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    with (RESULTS / f"{args.run}.jsonl").open("w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    write_json(RESULTS / f"{args.run}.json", summary)
+
+    print(f"{args.run}: {len(rows)} prompts, {out_tokens} tokens in {wall_s:.1f}s "
+          f"({summary['tokens_per_s']:.0f} tok/s), preemptions={summary['preemptions']}, "
+          f"prefix_cache_hits={summary['prefix_cache_hits']}")
+    if args.run == "D" and not summary["preemptions"]:
+        print("WARNING: run D saw no preemptions; lower --small-cache-blocks and rerun", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

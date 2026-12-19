@@ -17,21 +17,22 @@ The budget is one weekend test, then seven weeks at 10 to 12 hours a week. Nothi
 
 ## Weekend test: go or no-go
 
-Run vLLM as it ships and look for a gap worth filling. Use Qwen3-8B on one A100 or H100, with fixed seeds and 200 prompts.
+Run vLLM as it ships and look for a gap worth filling. The harness is in [weekend/](weekend/README.md), and the thresholds below are locked in [weekend/thresholds.toml](weekend/thresholds.toml). Use Qwen3-8B on one A100 or H100, with fixed seeds and 200 prompts.
 
 | Run | Setup | What it shows |
 |---|---|---|
 | A | One request at a time | The reference output |
+| A_inv | One request at a time, invariant mode on | The reference for C and D: invariant kernels can change output even at batch size 1 |
 | B | 32 at once, invariant mode off | How often normal serving diverges |
 | C | 32 at once, invariant mode on | What the mode fixes, and its speed cost |
 | D | Run C plus prefix-cache hits and a cache small enough to force preemption | Whether exactness holds under pressure; the vLLM docs don't say |
 | E | Resume a 32,000-token context: cached, cold, and after a restart | What losing a session costs |
 
-Record the share of replays that differ from run A, the position of the first different token, tokens per second, and time to first token.
+Record the share of replays that differ from their reference run, the position of the first different token, tokens per second, and time to first token.
 
 **Go if at least two of these are true:**
 
-- Run D has any mismatches.
+- Run D has any mismatches against A_inv.
 - Invariant mode costs more than 20% of throughput (C against B).
 - Resuming after a restart takes at least 5 times as long as a cached resume, including with a disk-backed cache such as LMCache.
 

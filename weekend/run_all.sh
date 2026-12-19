@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The whole weekend test, in order. SMOKE=1 runs 8 prompts per replay run into
+# results-smoke/, to check the pipeline before spending GPU hours.
+set -euo pipefail
+cd "$(dirname "$0")"
+PY=${PY:-python}
+if [[ "${SMOKE:-0}" == 1 ]]; then
+  export FORKPOINT_RESULTS=results-smoke; LIMIT=(--limit 8)
+else
+  export FORKPOINT_RESULTS=results; LIMIT=()
+fi
+mkdir -p "$FORKPOINT_RESULTS"
+# uv-made venvs have no pip, so fall back to uv
+"$PY" -m pip freeze > "$FORKPOINT_RESULTS/pip-freeze.txt" 2>/dev/null \
+  || uv pip freeze --python "$PY" > "$FORKPOINT_RESULTS/pip-freeze.txt"
+nvidia-smi > "$FORKPOINT_RESULTS/nvidia-smi.txt" || true
+
+[[ -f data/prompts.jsonl && -f data/long_context.json ]] || "$PY" make_prompts.py
+
+# Fast runs first, so a broken setup fails early. A and A_inv are the slow ones.
+for run in B C D A A_inv; do
+  echo "== run $run"
+  "$PY" run_replay.py --run "$run" "${LIMIT[@]}" 2>&1 | tee "$FORKPOINT_RESULTS/$run.log"
+done
+
+./run_e.sh 2>&1 | tee "$FORKPOINT_RESULTS/E.log"
+"$PY" analyze.py --results "$FORKPOINT_RESULTS"

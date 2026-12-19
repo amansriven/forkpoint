@@ -1,0 +1,22 @@
+# Go/no-go thresholds for the weekend test.
+#
+# These are locked before any results exist. Changing one after seeing results
+# defeats the test: if a threshold has to change, change it in a commit that
+# predates the results/ folder, and say why in the message.
+
+# Go if at least this many of the three criteria are true.
+min_criteria_true = 2
+
+# 1. Exactness breaks under pressure: run D has at least this many prompts
+#    whose output differs from A_inv.
+d_mismatches_min = 1
+
+# 2. Invariant mode is expensive: 1 - (C tokens/s / B tokens/s) is at least this.
+invariant_throughput_cost_min = 0.20
+
+# 3. Losing a session is expensive: the fastest resume after a full restart
+#    (cold prefill, or LMCache reloading from its disk tier) takes at least this
+#    many times the cached resume. Engine boot time is excluded on both sides.
+#    A restart of vLLM alone, with the LMCache server still in memory, is
+#    reported but does not count: a machine crash would lose that memory too.
+restart_slowdown_min = 5.0
