@@ -7,6 +7,7 @@ Rules (from memory: autonomous-loop-rules):
 - Do one item per iteration, top first. Tick it, add a one-line result under it, commit.
 - If an item needs the GPU cluster, a decision by the user, or a secret, move it to "Needs the user" and go on.
 - When no unticked item is left, stop the loop. Do not invent new work.
+- Hard stop: 2026-12-19 09:33 CST (user's request). At the start of every tick, run `date`; if it is at or past that time, stop the loop without starting an item. Don't start an item that can't finish before then.
 
 ## Queue
 
