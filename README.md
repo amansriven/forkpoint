@@ -4,7 +4,7 @@ An LLM inference server where every generation is a saved session. Go back to an
 
 It's built for debugging agents: take a failed run, fork it at the step that went wrong, change a tool result and compare the two outcomes.
 
-> **Status: pre-alpha.** Nothing is built yet. The first step is a go/no-go test of stock vLLM. See [plan.md](plan.md).
+> **Status: pre-alpha.** Nothing is built yet. The first step is a go/no-go test of stock vLLM: see [plan.md](plan.md) and [weekend/](weekend/README.md).
 
 ## What it guarantees
 
@@ -35,3 +35,7 @@ Multiple GPUs, quantization, speculative decoding, swapping to CPU memory, a web
 4. Durability: token log and checkpointed cache blocks
 5. Exact replay: batch-invariant kernels and position-seeded sampling
 6. Benchmarks against vLLM and SGLang, reproducible with one command
+
+## License
+
+MIT. See [LICENSE](LICENSE).
