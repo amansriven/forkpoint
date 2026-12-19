@@ -22,7 +22,8 @@ Rules (from memory: autonomous-loop-rules):
   - Result (2026-12-19): connector and server flags match the docs; added `"shared": true` to the default L2 adapter so the disk tier survives a restart. Page-cache caveat in NOTES.md.
 - [x] 5. Dry-run `make_prompts.py` on the Mac in a throwaway venv (tokenizer and Dolly only, no weights). Check that every prompt starts with exactly 1,500 shared tokens, user parts are ≤ 2,000 tokens, and the long context is exactly 32,000. Add a check for these to the script if it lacks one.
   - Result (2026-12-19): ran OK, reproducible; shared prefix 1,508 tokens, user parts ≤ 1,136, long context 31,839. Added a shared-prefix assert. Details in NOTES.md.
-- [ ] 6. Add an end-to-end analyze test: build a fake `results/` folder with files in the exact format `run_replay.py` and `run_resume.py` write, run `analyze.py` on it, and check `summary.md`. Catches format drift between writers and reader.
+- [x] 6. Add an end-to-end analyze test: build a fake `results/` folder with files in the exact format `run_replay.py` and `run_resume.py` write, run `analyze.py` on it, and check `summary.md`. Catches format drift between writers and reader.
+  - Result (2026-12-19): added `weekend/test_e2e.py` (fake vllm module, real writers, real analyze; expects Go, 2 D mismatches). Passes in 2s; renaming a writer field makes it fail. Added `FORKPOINT_DATA` override to common.py.
 - [ ] 7. Write `weekend/preflight.sh`, run first in the sbatch job: GPU present and its type, free disk on `$SCRATCH` for weights and the LMCache disk tier, `HF_HOME` has Qwen3-8B, the data files exist. Fails fast with a clear message.
 - [ ] 8. Estimate GPU hours for the smoke and full runs from the settings in `common.py` and write them, with the reasoning, into `weekend/NOTES.md`, so the sbatch `--time` lines can be checked.
 

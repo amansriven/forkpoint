@@ -11,7 +11,7 @@ import platform
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DATA = HERE / "data"
+DATA = Path(os.environ.get("FORKPOINT_DATA", HERE / "data"))
 RESULTS = Path(os.environ.get("FORKPOINT_RESULTS", HERE / "results"))
 
 MODEL = os.environ.get("FORKPOINT_MODEL", "Qwen/Qwen3-8B")

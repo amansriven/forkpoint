@@ -64,3 +64,4 @@ Results go to `weekend/results/`. The verdict is in `summary.md`, and `python3 w
 | `run_resume.py`, `run_e.sh` | Run E, including starting, killing and restarting the LMCache server |
 | `analyze.py` | Compares the runs, applies the thresholds and writes the verdict |
 | `test_analyze.py` | Tests the verdict logic on made-up results: `python3 -m unittest weekend/test_analyze.py` |
+| `test_e2e.py` | Runs the real writers against a fake vllm module, then analyze.py, and expects Go: `python3 -m unittest weekend/test_e2e.py` |
