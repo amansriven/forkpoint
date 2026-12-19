@@ -16,7 +16,8 @@ Rules (from memory: autonomous-loop-rules):
   - Result (2026-12-19): 8/8 tests pass, all 7 scripts compile. Nothing to fix.
 - [x] 2. Lint the shell scripts (`run_all.sh`, `run_e.sh`, `setup.sh`, `slurm/weekend.sbatch`) with shellcheck via `uvx shellcheck-py` and the Python with `uvx ruff check`. Fix real bugs only, not style.
   - Result (2026-12-19): shellcheck clean on all 4 scripts. ruff: 13 findings, none bugs (11 style; implicit concat in analyze.py:158 and broad except in common.py:101 are deliberate). No changes.
-- [ ] 3. Check every vLLM API the harness uses against current vLLM docs (Context7): `VLLM_BATCH_INVARIANT`, `LLM(...)` arguments, `TokensPrompt`, the preemption metric name read by `metric()`, `SamplingParams(seed=...)`. Write findings to `weekend/NOTES.md`; fix clear mismatches.
+- [x] 3. Check every vLLM API the harness uses against current vLLM docs (Context7): `VLLM_BATCH_INVARIANT`, `LLM(...)` arguments, `TokensPrompt`, the preemption metric name read by `metric()`, `SamplingParams(seed=...)`. Write findings to `weekend/NOTES.md`; fix clear mismatches.
+  - Result (2026-12-19): API mostly current; TokensPrompt import moved to `vllm`. Invariant mode wants compute capability 9.0+, so prefer H100. Details in NOTES.md.
 - [ ] 4. Same for LMCache: `KVTransferConfig(kv_connector="LMCacheMPConnector", ...)`, the server command in `run_e.sh`, and `LMCACHE_L2_ADAPTER`. Add findings to `weekend/NOTES.md`.
 - [ ] 5. Dry-run `make_prompts.py` on the Mac in a throwaway venv (tokenizer and Dolly only, no weights). Check that every prompt starts with exactly 1,500 shared tokens, user parts are ≤ 2,000 tokens, and the long context is exactly 32,000. Add a check for these to the script if it lacks one.
 - [ ] 6. Add an end-to-end analyze test: build a fake `results/` folder with files in the exact format `run_replay.py` and `run_resume.py` write, run `analyze.py` on it, and check `summary.md`. Catches format drift between writers and reader.
@@ -25,5 +26,6 @@ Rules (from memory: autonomous-loop-rules):
 
 ## Needs the user
 
+- Pick ACES H100 over Grace A100: vLLM docs say invariant mode needs compute capability 9.0+ (see weekend/NOTES.md).
 - Fill in the `#SBATCH` partition and account lines for Grace or ACES.
 - Run the smoke test, then the full run, on the cluster.

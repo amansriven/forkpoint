@@ -47,7 +47,7 @@ def main() -> None:
     os.environ["VLLM_BATCH_INVARIANT"] = "1" if cfg["invariant"] else "0"
 
     from vllm import LLM
-    from vllm.inputs import TokensPrompt
+    from vllm import TokensPrompt
 
     from common import (
         MODEL, REPLAY_MAX_MODEL_LEN, RESULTS, environment, load_prompts, metric,
