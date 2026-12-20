@@ -41,7 +41,7 @@ weekend/.venv/bin/huggingface-cli download Qwen/Qwen3-8B   # weights, about 16 G
 Smoke test (8 prompts per replay run, about 30 minutes), then the full run (about 4 to 6 hours):
 
 ```sh
-SMOKE=1 sbatch --time=01:00:00 weekend/slurm/weekend.sbatch
+SMOKE=1 sbatch --time=01:30:00 weekend/slurm/weekend.sbatch
 sbatch weekend/slurm/weekend.sbatch
 ```
 

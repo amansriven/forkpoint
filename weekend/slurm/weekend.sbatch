@@ -1,9 +1,10 @@
 #!/bin/bash
 # Submit from the repo root:  sbatch weekend/slurm/weekend.sbatch
-# Smoke test first:           SMOKE=1 sbatch --time=01:00:00 weekend/slurm/weekend.sbatch
+# Smoke test first:           SMOKE=1 sbatch --time=01:30:00 weekend/slurm/weekend.sbatch
 #
 # Written for TAMU HPRC ACES (H100): vLLM invariant mode needs compute
-# capability 9.0+, so not Grace A100s. Check the partition name and add your account line.
+# capability 9.0+, so not Grace A100s. Partition and gres checked against the ACES
+# docs (2026-12-20). Set the account line: run `myproject` on ACES to find yours.
 #SBATCH --job-name=forkpoint-weekend
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:h100:1
