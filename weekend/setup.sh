@@ -43,4 +43,5 @@ if importlib.util.find_spec("lmcache.integration.vllm.lmcache_mp_connector") is 
     raise SystemExit(f"lmcache {version('lmcache')} has no lmcache_mp_connector, which run E needs")
 print("installed:", *(f"{p} {version(p)}" for p in ("vllm", "lmcache", "torch")))
 EOF
+./pack_env.sh
 echo "Next: .venv/bin/python make_prompts.py   (downloads the model's tokenizer and Dolly)"

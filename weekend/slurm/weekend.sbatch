@@ -24,7 +24,11 @@ export HF_HUB_OFFLINE=1
 # vLLM and Triton cache compiled kernels: keep those off the home file quota too.
 export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SCRATCH/cache}
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$SCRATCH/cache/triton}
-export PY="$PWD/.venv/bin/python"
-export PATH="$PWD/.venv/bin:$PATH"
+# Run from the node's local disk: imports from scratch take minutes each time.
+ENV_DIR=${TMPDIR:-/tmp}/forkpoint-env-$SLURM_JOB_ID
+trap 'rm -rf "$ENV_DIR"' EXIT
+time ./stage_env.sh "$ENV_DIR"
+export PY="$ENV_DIR/.venv/bin/python"
+export PATH="$ENV_DIR/.venv/bin:$PATH"
 ./preflight.sh
 ./run_all.sh

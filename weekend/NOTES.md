@@ -64,3 +64,9 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 - vLLM 0.33.0 is the newest version that resolves with LMCache 0.5.9. It pins torch 2.14.0, the version LMCache's `pyproject.toml` builds against. Its source has the same A100 branch for invariant mode as 0.35.0.
 - vLLM needs llguidance 1.7.x, whose x86_64 wheel needs glibc 2.31. Grace has 2.28, so it builds from source with Rust. The first try filled the home folder's 10,000-file quota, so `setup.sh` and the job now keep caches on `$SCRATCH`, and the build is limited to 4 jobs because login nodes allow 8 cores.
 - torch 2.14.0 here uses CUDA 13, which needs NVIDIA driver 580 or later. Preflight now checks that torch can use the GPU and that the LMCache connector imports.
+
+## First run on a Grace A100 (2026-12-21)
+
+- Node g079: A100-PCIE-40GB, driver 580.196.07. torch 2.14.0 (CUDA 13.0) sees the GPU, and vLLM 0.33.0 and the LMCache 0.5.9 connector both import.
+- **Importing them from scratch took 13 min 27 s**, with only 31 s of CPU time. A second import in the same job hadn't finished after about 6 minutes. The job starts vLLM 9 times, so it now unpacks the environment from `env.tar` onto local disk first.
+- Grace rejects jobs that don't set `--ntasks`.
