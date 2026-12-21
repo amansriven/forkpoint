@@ -20,13 +20,13 @@ free_gib() {
   df -Pk "$d" | awk 'NR==2 {printf "%d", $4 / 1048576}'
 }
 
-# 1. GPU: invariant mode needs compute capability 9.0+ (see NOTES.md)
+# 1. GPU: invariant mode needs compute capability 8.0+, an A100 or newer (see NOTES.md)
 command -v nvidia-smi >/dev/null || fail "nvidia-smi not found: not on a GPU node?"
 gpu=$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader | head -1) \
   || fail "nvidia-smi could not list a GPU"
 [[ -n "$gpu" ]] || fail "no GPU visible (check --gres)"
 cap=${gpu##*, }
-[[ "${cap%%.*}" -ge 9 ]] || fail "GPU is '$gpu'; invariant mode needs compute capability 9.0+ (an H100 on ACES)"
+[[ "${cap%%.*}" -ge 8 ]] || fail "GPU is '$gpu'; invariant mode needs compute capability 8.0+ (an A100 on Grace)"
 ok "GPU $gpu"
 
 # 2. Python environment

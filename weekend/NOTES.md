@@ -2,7 +2,7 @@
 
 ## vLLM API check (2026-12-19, against docs.vllm.ai/en/stable)
 
-- **`VLLM_BATCH_INVARIANT`**: still the switch, read as `bool(int(...))`, so `"0"`/`"1"` is right. **Use an H100 (ACES), not an A100 (Grace).** The env-var reference says invariant mode requires compute capability 9.0 or higher. The feature page says 8.0, but its tuned-matmul path lists only Ada, Hopper and Blackwell. On an A100, run C may be slower or less invariant than on an H100, which would skew criteria 1 and 2.
+- **`VLLM_BATCH_INVARIANT`**: still the switch, read as `bool(int(...))`, so `"0"`/`"1"` is right. The docs conflict on the GPU: the env-var reference says compute capability 9.0 or higher, the feature page says 8.0. The source says 8.0, so an A100 works; see "Running on Grace" below.
 - **Metrics**: the counters are `vllm:num_preemptions`, `vllm:prefix_cache_hits` and `vllm:prefix_cache_queries`. `metric(m, "preempt")` matches only `num_preemptions`, because `read_metrics` keeps counters and gauges, and `request_num_preemptions` is a histogram. `"prefix_cache_hits"` also matches `vllm:external_prefix_cache_hits`, which is 0 without a KV connector, so the sum is unchanged.
 - **`LLM.get_metrics()`** with `disable_log_stats=False`: matches the docs example.
 - **`TokensPrompt`**: the docs list it under `vllm` and `vllm.inputs.llm`. Changed both imports to `from vllm import TokensPrompt`, which has been stable for many versions.
@@ -42,5 +42,16 @@ These are rough estimates from first principles, not measurements. The smoke tes
 ## Smoke test size (2026-12-21, computed from data/prompts.jsonl)
 
 - Run D's cache is 400 blocks. With the shared prefix stored once, the first 8 prompts need at most 392 blocks even if every output reaches 512 tokens, so an 8-prompt smoke test could never preempt. The first 32 need about 590 blocks at 128 output tokens each and 1,355 at 512. The smoke test now uses 32, which also tests the real batch size.
-- The extra 24 prompts add at most 12,288 output tokens per run: about 1 to 1.5 minutes for A and 2 to 4 for A_inv at the speeds assumed above. `--time=01:30:00` still fits.
+- The extra 24 prompts add at most 12,288 output tokens per run: about 1 to 1.5 minutes for A and 2 to 4 for A_inv at the speeds assumed above. `--time=01:30:00` still fits on an H100; for an A100 see below.
 - `huggingface-cli` is gone from current `huggingface_hub` (checked on 2.8.0; vLLM 0.35.0 requires 2.0 or later). The download command is now `hf download`.
+
+## Running on Grace (2026-12-21)
+
+The available allocations are Grace and FASTER, not ACES, so the test moves from an H100 to an A100. This was decided before any results exist, and the thresholds are unchanged.
+
+- **vLLM 0.35.0 supports invariant mode on an A100**, from reading the source, not from running it. `enable_batch_invariant_mode()` in `vllm/model_executor/determinism/batch_invariant.py` has a branch for compute capability 8.x that replaces mm, addmm, matmul and linear with Triton kernels. vLLM's determinism tests require "CUDA >= Ampere (SM80)".
+- **Criterion 2 may lean toward Go.** The tuned matmul settings cover Ada, Hopper and Blackwell, so an A100 falls back to untuned defaults. Report the throughput cost as an A100 number. If the verdict depends on criterion 2 being close to 20%, say so in the write-up.
+- **Criterion 1 is unaffected as a test**, but its result holds for the A100 only: the H100 uses different kernels.
+- **Time**: these scale the H100 estimate by memory bandwidth (about 1.6 TB/s against 3.35), so expect about 100 tokens/s for A. The full run is then about 17 to 20 minutes for A, 25 to 60 for A_inv, 10 to 20 for B, C and D, and 20 to 45 for engine starts: **about 1.5 to 2.5 hours**. The smoke test is **35 to 75 minutes**, so it now asks for `--time=02:00:00`.
+- **Memory**: a 40 GB A100 is enough. After 16 GB of weights, about 18 GB is left for the cache at vLLM's default 0.9 memory limit. The 32,000-token session takes 4.4 GiB, and 32 typical requests without prefix sharing take about 10 GiB.
+- **Not checked**: Grace's glibc (`setup.sh` checks for 2.28+), its NVIDIA driver version against torch 2.14, and its GPU charge rate.

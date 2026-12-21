@@ -2,7 +2,7 @@
 
 Before building anything, measure where stock vLLM falls short. If it doesn't fall short enough, forkpoint isn't worth building. The reasoning is in [plan.md](../plan.md#weekend-test-go-or-no-go); the go/no-go thresholds are locked in [thresholds.toml](thresholds.toml) before any results exist.
 
-The setup is Qwen3-8B on one H100 (ACES), with 200 prompts and a fixed seed for each prompt.
+The setup is Qwen3-8B on one A100 (Grace), with 200 prompts and a fixed seed for each prompt.
 
 ## Runs
 
@@ -29,23 +29,26 @@ Every prompt starts with the same 1,500-token system message. Prefix caching is 
 
 ## Running it on the cluster
 
-On a login node, from the repo root:
+On a Grace login node. Everything large goes on `$SCRATCH`, to stay off the home quota:
 
 ```sh
-export HF_HOME=$SCRATCH/hf
+cd $SCRATCH && git clone -b claude/auto https://github.com/amansriven/forkpoint.git && cd forkpoint
+export HF_HOME=$SCRATCH/hf UV_CACHE_DIR=$SCRATCH/uv-cache UV_PYTHON_INSTALL_DIR=$SCRATCH/uv-python
+export PATH=$HOME/.local/bin:$PATH
+command -v uv || curl -LsSf https://astral.sh/uv/install.sh | sh
 weekend/setup.sh                                  # venv with vLLM and LMCache
 weekend/.venv/bin/python weekend/make_prompts.py  # downloads Dolly and the tokenizer; writes weekend/data/
 weekend/.venv/bin/hf download Qwen/Qwen3-8B   # weights, about 16 GB
 ```
 
-Smoke test (32 prompts per replay run, about 30 to 60 minutes), then the full run (about 4 to 6 hours):
+Smoke test (32 prompts per replay run, about 35 to 75 minutes), then the full run (about 1.5 to 2.5 hours). `ACCOUNT` is your Grace number from `myproject`:
 
 ```sh
-SMOKE=1 sbatch --time=01:30:00 weekend/slurm/weekend.sbatch
-sbatch weekend/slurm/weekend.sbatch
+SMOKE=1 sbatch --account=ACCOUNT --time=02:00:00 weekend/slurm/weekend.sbatch
+sbatch --account=ACCOUNT weekend/slurm/weekend.sbatch
 ```
 
-Check the `#SBATCH` lines in `weekend/slurm/weekend.sbatch` first: the partition and your account. The job targets ACES (H100), because invariant mode needs an H100-class GPU; see NOTES.md.
+Submit from the same shell, so the job inherits `HF_HOME` and `PATH`. Run `gpuavail` first to confirm the A100 name in `weekend/slurm/weekend.sbatch`. vLLM ships tuned invariant matmul settings for the H100 but not the A100, so criterion 2 is an A100 number and may overstate the cost on newer GPUs; see NOTES.md.
 
 Results go to `weekend/results/`. The verdict is in `summary.md`, and `python3 weekend/analyze.py` redoes it from the raw files.
 
@@ -59,7 +62,7 @@ Results go to `weekend/results/`. The verdict is in `summary.md`, and `python3 w
 
 | File | What it does |
 |---|---|
-| `preflight.sh` | Run first by the sbatch job: checks for an H100, vllm and lmcache, the downloaded weights, the data files and disk space, and stops with a clear message if any is missing |
+| `preflight.sh` | Run first by the sbatch job: checks for an A100 or newer, vllm and lmcache, the downloaded weights, the data files and disk space, and stops with a clear message if any is missing |
 | `make_prompts.py` | Builds the prompts as token ids, so tokenization can't differ between runs |
 | `run_replay.py` | Runs A, A_inv, B, C and D; one process per run, because invariant mode is fixed at import |
 | `run_resume.py`, `run_e.sh` | Run E, including starting, killing and restarting the LMCache server |
