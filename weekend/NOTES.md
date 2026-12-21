@@ -70,3 +70,5 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 - Node g079: A100-PCIE-40GB, driver 580.196.07. torch 2.14.0 (CUDA 13.0) sees the GPU, and vLLM 0.33.0 and the LMCache 0.5.9 connector both import.
 - **Importing them from scratch took 13 min 27 s**, with only 31 s of CPU time. A second import in the same job hadn't finished after about 6 minutes. The job starts vLLM 9 times, so it now unpacks the environment from `env.tar` onto local disk first.
 - Grace rejects jobs that don't set `--ntasks`.
+- **FlashInfer's sampler is off** (`VLLM_USE_FLASHINFER_SAMPLER=0` in `run_all.sh`). The first smoke test (job 21013104) failed in vLLM's warm-up because FlashInfer compiles with `nvcc`, which the node lacks. In vLLM 0.33.0, `sample()` in `v1/worker/gpu/sample/sampler.py` skips that sampler for any batch with a per-request seed. All requests here are seeded, so results are unaffected.
+- That same file samples from each request's seed and token position. This is what week 5's first item plans to build, so check how far vLLM's version already goes before writing one.

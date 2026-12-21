@@ -10,6 +10,10 @@ if [[ "${SMOKE:-0}" == 1 ]]; then
 else
   export FORKPOINT_RESULTS=results; LIMIT=()
 fi
+# vLLM warms up FlashInfer's sampler, which compiles with nvcc, and Grace nodes
+# have none. Every request here is seeded, and vLLM never uses that sampler for
+# seeded requests, so turning it off doesn't change any output.
+export VLLM_USE_FLASHINFER_SAMPLER=0
 mkdir -p "$FORKPOINT_RESULTS"
 # uv-made venvs have no pip, so fall back to uv
 "$PY" -m pip freeze > "$FORKPOINT_RESULTS/pip-freeze.txt" 2>/dev/null \
