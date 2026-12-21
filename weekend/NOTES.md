@@ -55,3 +55,12 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 - **Time**: these scale the H100 estimate by memory bandwidth (about 1.6 TB/s against 3.35), so expect about 100 tokens/s for A. The full run is then about 17 to 20 minutes for A, 25 to 60 for A_inv, 10 to 20 for B, C and D, and 20 to 45 for engine starts: **about 1.5 to 2.5 hours**. The smoke test is **35 to 75 minutes**, so it now asks for `--time=02:00:00`.
 - **Memory**: a 40 GB A100 is enough. After 16 GB of weights, about 18 GB is left for the cache at vLLM's default 0.9 memory limit. The 32,000-token session takes 4.4 GiB, and 32 typical requests without prefix sharing take about 10 GiB.
 - **Not checked**: Grace's glibc (`setup.sh` checks for 2.28+), its NVIDIA driver version against torch 2.14, and its GPU charge rate.
+
+## Pinned versions (2026-12-21)
+
+`setup.sh` now pins **vLLM 0.33.0 and LMCache 0.5.9**. Resolved for Linux and Python 3.12, but not yet run on a GPU.
+
+- vLLM 0.34.0 and later need `opentelemetry-api>=1.45.1`, while LMCache 0.4.4 and later cap it at 1.40.0. An unpinned install on Grace therefore paired vLLM 0.35.0 with LMCache 0.4.3, which has no `lmcache_mp_connector` module and targets CUDA 12. Run E would have failed after all the replay runs.
+- vLLM 0.33.0 is the newest version that resolves with LMCache 0.5.9. It pins torch 2.14.0, the version LMCache's `pyproject.toml` builds against. Its source has the same A100 branch for invariant mode as 0.35.0.
+- vLLM needs llguidance 1.7.x, whose x86_64 wheel needs glibc 2.31. Grace has 2.28, so it builds from source with Rust.
+- torch 2.14.0 here uses CUDA 13, which needs NVIDIA driver 580 or later. Preflight now checks that torch can use the GPU and that the LMCache connector imports.

@@ -31,6 +31,10 @@ ok "GPU $gpu"
 
 # 2. Python environment
 "$PY" -c "import vllm, lmcache" 2>/dev/null || fail "$PY cannot import vllm and lmcache: run weekend/setup.sh"
+"$PY" -c "import torch, sys; sys.exit(not torch.cuda.is_available())" \
+  || fail "torch cannot use the GPU: the NVIDIA driver ($(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1)) may be too old for its CUDA version"
+"$PY" -c "import lmcache.integration.vllm.lmcache_mp_connector" \
+  || fail "the LMCache connector for run E does not import (error above): rerun weekend/setup.sh"
 command -v lmcache >/dev/null || fail "lmcache CLI not on PATH (run E starts the server with it)"
 ok "vllm $("$PY" -c 'import vllm; print(vllm.__version__)'), lmcache CLI found"
 
