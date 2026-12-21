@@ -3,3 +3,4 @@ __pycache__/
 weekend/data/
 weekend/results-smoke/
 *.log
+.claude/
