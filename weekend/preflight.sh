@@ -36,7 +36,7 @@ ok "vllm $("$PY" -c 'import vllm; print(vllm.__version__)'), lmcache CLI found"
 
 # 3. Model weights already downloaded (the job runs with HF_HUB_OFFLINE=1)
 snap=$(ls -d "$HF/hub/models--${MODEL//\//--}/snapshots/"*/ 2>/dev/null | head -1 || true)
-[[ -n "$snap" && -f "$snap/config.json" ]] || fail "$MODEL not in $HF/hub: run huggingface-cli download $MODEL on the login node"
+[[ -n "$snap" && -f "$snap/config.json" ]] || fail "$MODEL not in $HF/hub: run hf download $MODEL on the login node"
 compgen -G "$snap*.safetensors" >/dev/null || fail "$MODEL in $snap has no .safetensors weights: the download is incomplete"
 ok "$MODEL weights in $snap"
 

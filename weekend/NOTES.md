@@ -36,5 +36,11 @@ These are rough estimates from first principles, not measurements. The smoke tes
   - **B, C, D** (32 at once): thousands of tokens/s, so a few minutes each. D also recomputes preempted requests. That's **5 to 10 minutes** for the three together.
 - **Run E** apart from engine starts: six 32,000-token prefills of about 2 to 4 s each, plus the 30 s settle after storing. That's **2 to 3 minutes**.
 - **Full run: about 1 to 1.5 GPU-hours.** The README's "4 to 6 hours" is conservative, and `--time=08:00:00` leaves plenty of margin.
-- **Smoke run** (8 prompts per replay run, run E at full size): almost all engine starts, so **25 to 50 minutes**. `--time=01:00:00` could be tight on a first start with a cold compile cache. **Suggestion: submit the smoke test with `--time=01:30:00`.**
+- **Smoke run** (estimated for 8 prompts per replay run; now 32, see below; run E at full size): almost all engine starts, so **25 to 50 minutes**. `--time=01:00:00` could be tight on a first start with a cold compile cache. **Suggestion: submit the smoke test with `--time=01:30:00`.**
 - If run A turns out much slower than 150 tokens/s, the full-run time scales with it. The smoke test's tokens/s in `A.json` shows this within minutes.
+
+## Smoke test size (2026-12-21, computed from data/prompts.jsonl)
+
+- Run D's cache is 400 blocks. With the shared prefix stored once, the first 8 prompts need at most 392 blocks even if every output reaches 512 tokens, so an 8-prompt smoke test could never preempt. The first 32 need about 590 blocks at 128 output tokens each and 1,355 at 512. The smoke test now uses 32, which also tests the real batch size.
+- The extra 24 prompts add at most 12,288 output tokens per run: about 1 to 1.5 minutes for A and 2 to 4 for A_inv at the speeds assumed above. `--time=01:30:00` still fits.
+- `huggingface-cli` is gone from current `huggingface_hub` (checked on 2.8.0; vLLM 0.35.0 requires 2.0 or later). The download command is now `hf download`.

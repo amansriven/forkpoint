@@ -35,10 +35,10 @@ On a login node, from the repo root:
 export HF_HOME=$SCRATCH/hf
 weekend/setup.sh                                  # venv with vLLM and LMCache
 weekend/.venv/bin/python weekend/make_prompts.py  # downloads Dolly and the tokenizer; writes weekend/data/
-weekend/.venv/bin/huggingface-cli download Qwen/Qwen3-8B   # weights, about 16 GB
+weekend/.venv/bin/hf download Qwen/Qwen3-8B   # weights, about 16 GB
 ```
 
-Smoke test (8 prompts per replay run, about 30 minutes), then the full run (about 4 to 6 hours):
+Smoke test (32 prompts per replay run, about 30 to 60 minutes), then the full run (about 4 to 6 hours):
 
 ```sh
 SMOKE=1 sbatch --time=01:30:00 weekend/slurm/weekend.sbatch

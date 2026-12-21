@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# The whole weekend test, in order. SMOKE=1 runs 8 prompts per replay run into
-# results-smoke/, to check the pipeline before spending GPU hours.
+# The whole weekend test, in order. SMOKE=1 runs 32 prompts per replay run into
+# results-smoke/, to check the pipeline before spending GPU hours. Fewer than
+# that can fit in run D's 400-block cache, so it would never preempt.
 set -euo pipefail
 cd "$(dirname "$0")"
 PY=${PY:-python}
 if [[ "${SMOKE:-0}" == 1 ]]; then
-  export FORKPOINT_RESULTS=results-smoke; LIMIT=(--limit 8)
+  export FORKPOINT_RESULTS=results-smoke; LIMIT=(--limit 32)
 else
   export FORKPOINT_RESULTS=results; LIMIT=()
 fi
