@@ -9,6 +9,7 @@
 #SBATCH --job-name=forkpoint-weekend
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:a100:1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=96G
 #SBATCH --time=08:00:00
