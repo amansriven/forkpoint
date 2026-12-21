@@ -38,6 +38,8 @@ Record the share of replays that differ from their reference run, the position o
 
 If fewer than two are true, stop and write up the measurements as a short post. The thresholds are judgment calls, so change them before you see results, not after.
 
+**If the verdict is Go but run D is clean** (preemptions and prefix-cache hits above 0, no mismatches against A_inv), vLLM's replay already held up under pressure in this test. Exact replay then stops being a selling point: weeks 5–6 shrink to reusing vLLM's approach and passing the replay exit test, and the project leads with forking and durability. This rule was added on 2026-12-21, before any results.
+
 ## Milestones
 
 The project is showable from the end of week 3.
