@@ -20,6 +20,9 @@ cd "${SLURM_SUBMIT_DIR}/weekend"
 # compute node: run make_prompts.py on the login node first, which fetches them.
 export HF_HOME=${HF_HOME:-$SCRATCH/hf}
 export HF_HUB_OFFLINE=1
+# vLLM and Triton cache compiled kernels: keep those off the home file quota too.
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SCRATCH/cache}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$SCRATCH/cache/triton}
 export PY="$PWD/.venv/bin/python"
 export PATH="$PWD/.venv/bin:$PATH"
 ./preflight.sh

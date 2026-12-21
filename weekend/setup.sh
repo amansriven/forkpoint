@@ -10,6 +10,15 @@ if glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null); then
   [[ "$(printf '%s\n' 2.28 "$glibc" | sort -V | head -1)" == 2.28 ]] \
     || { echo "glibc is $glibc; the vLLM wheels need 2.28+" >&2; exit 1; }
 fi
+# Grace's home folder allows only 10,000 files, and building llguidance installs
+# Rust under the cache folder. Keep all of it on scratch.
+if [[ -n "${SCRATCH:-}" ]]; then
+  export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$SCRATCH/cache}
+  export UV_CACHE_DIR=${UV_CACHE_DIR:-$SCRATCH/uv-cache}
+  export UV_PYTHON_INSTALL_DIR=${UV_PYTHON_INSTALL_DIR:-$SCRATCH/uv-python}
+fi
+# Grace suspends accounts that use more than 8 cores on login nodes.
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} UV_CONCURRENT_BUILDS=1 UV_CONCURRENT_INSTALLS=4
 # Pinned together: both wheels are built for torch 2.14.0. Left unpinned, uv
 # pairs the newest vLLM with an old LMCache that lacks run E's connector (see
 # NOTES.md). llguidance has no wheel for glibc 2.28, so it builds from source.

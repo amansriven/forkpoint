@@ -33,7 +33,7 @@ On a Grace login node. Everything large goes on `$SCRATCH`, to stay off the home
 
 ```sh
 cd $SCRATCH && git clone -b claude/auto https://github.com/amansriven/forkpoint.git && cd forkpoint
-export HF_HOME=$SCRATCH/hf UV_CACHE_DIR=$SCRATCH/uv-cache UV_PYTHON_INSTALL_DIR=$SCRATCH/uv-python
+export HF_HOME=$SCRATCH/hf XDG_CACHE_HOME=$SCRATCH/cache UV_CACHE_DIR=$SCRATCH/uv-cache UV_PYTHON_INSTALL_DIR=$SCRATCH/uv-python
 export PATH=$HOME/.local/bin:$PATH
 command -v uv || curl -LsSf https://astral.sh/uv/install.sh | sh
 weekend/setup.sh                                  # venv with vLLM and LMCache

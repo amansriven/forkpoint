@@ -62,5 +62,5 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 
 - vLLM 0.34.0 and later need `opentelemetry-api>=1.45.1`, while LMCache 0.4.4 and later cap it at 1.40.0. An unpinned install on Grace therefore paired vLLM 0.35.0 with LMCache 0.4.3, which has no `lmcache_mp_connector` module and targets CUDA 12. Run E would have failed after all the replay runs.
 - vLLM 0.33.0 is the newest version that resolves with LMCache 0.5.9. It pins torch 2.14.0, the version LMCache's `pyproject.toml` builds against. Its source has the same A100 branch for invariant mode as 0.35.0.
-- vLLM needs llguidance 1.7.x, whose x86_64 wheel needs glibc 2.31. Grace has 2.28, so it builds from source with Rust.
+- vLLM needs llguidance 1.7.x, whose x86_64 wheel needs glibc 2.31. Grace has 2.28, so it builds from source with Rust. The first try filled the home folder's 10,000-file quota, so `setup.sh` and the job now keep caches on `$SCRATCH`, and the build is limited to 4 jobs because login nodes allow 8 cores.
 - torch 2.14.0 here uses CUDA 13, which needs NVIDIA driver 580 or later. Preflight now checks that torch can use the GPU and that the LMCache connector imports.
