@@ -61,7 +61,8 @@ The project is showable from the end of week 3.
 
 ### Weeks 1–2: core engine
 
-- [ ] Load Qwen3-0.6B in PyTorch and match HuggingFace greedy output token for token
+- [x] Load Qwen3-0.6B in PyTorch and match HuggingFace greedy output token for token
+  - 2026-12-22: `forkpoint/model.py`, checked by `tests/test_model_vs_hf.py`. In float32 on the CPU, prompt logits are bit-identical to HuggingFace's eager attention and greedy tokens match on 5 prompts of 4 to 424 tokens. bfloat16 also matched on all 5, on the CPU and on the Mac's GPU (MPS).
 - [ ] Write the block allocator with reference counts, and a block table per session
 - [ ] Write the scheduler: requests join and leave the batch at every step
 - [ ] Add a streaming HTTP API
