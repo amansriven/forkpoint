@@ -48,7 +48,12 @@ If fewer than two are true, stop and write up the measurements as a short post. 
 | Invariant mode throughput cost, 1 − C/B | 0.337 (669 → 444 tok/s) | ≥ 0.20 |
 | Full-restart resume / cached resume | 24.6 (1.663 s vs 0.068 s; cold prefill 4.173 s) | ≥ 5 |
 
-The "Go but run D is clean" rule does not apply. But the cause of failure is not the one run D was built to find: **run C, with no memory pressure, mismatched A_inv on 38 of 200 prompts**, and D's one mismatch (prompt 133) is one of C's 38. Stock vLLM's invariant mode is not reliably exact on this A100 even without pressure; preemption and prefix caching added nothing measurable. Exact replay stays a selling point, and weeks 5–6 start by finding the cause (see `weekend/NOTES.md`, "Full run").
+The "Go but run D is clean" rule does not apply as written, but its premise needs care. D's one mismatch (prompt 133) is not caused by memory pressure: every batched invariant run differs from A_inv on prompt 133 and only there, with or without pressure, chunking, overlapped scheduling or the prefix cache (`weekend/diag.sh`, job 21016264). So the Go rests on criteria 2 and 3, which are enough on their own. What the test found about exact replay on this A100:
+
+- **One reproducible gap:** prompt 133 comes out differently at batch size 32 than at batch size 1, every time, under every setting tried. Invariant mode leaves at least one operation that depends on batch size.
+- **One rare one-off:** in job 21015797, run C differed from A_inv on 38 prompts instead of 1. Seven later runs of C with identical inputs, and D in the same job, gave the usual result, so something in that one process came out differently.
+
+Exact replay stays a selling point, because stock vLLM does not deliver it here. Weeks 5–6 start from these two cases (details in `weekend/NOTES.md`, "Full run" and "Diagnosis").
 
 ## Milestones
 

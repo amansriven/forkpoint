@@ -84,6 +84,8 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 
 ## Full run (job 21015797, node g062, 2026-12-21): what replay mismatches tell us
 
+**Superseded in part by "Diagnosis" below:** the 38 C mismatches were a one-off of that job's C process, not an effect of what else was in the batch.
+
 - Summary in `results/summary.md` on Grace, copied to `results-21015797/`. Verdict Go, 3 of 3; numbers in `plan.md`.
 - Mismatches against the reference: B vs A 111/200 (normal kernels, expected); **C vs A_inv 38/200**; D vs A_inv 1/200 (prompt 133, also in C's list); A_inv vs A 107/200 (expected).
 - Across jobs (smoke 21014092 on g060 vs full run on g062, first 32 prompts): A 0/32 differ, A_inv 0/32 differ, **C 7/32 differ** (4, 9, 11, 17, 23, 24, 27), and those 7 are exactly C's mismatches against A_inv in the full run. Smoke C matched A_inv on all 32.
@@ -92,4 +94,20 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 - Not yet known: whether the trigger is mixed prefill/decode steps, chunked prefill (C prefills up to 32 × ~1,536 tokens with no prefix cache), or something that varies between runs (the 37,636 vs 37,650 totals suggest scheduling or kernel choice is not fixed even with identical inputs). vLLM tunes invariant mode for Ada, Hopper and Blackwell, not the A100, so the result may also be A100-specific.
 - On this A100, vLLM 0.33.0 caps a step at 8,192 tokens (the log's "compile range (1, 8192)"), so C splits its prompts into chunks; A_inv, one prompt of at most 2,644 tokens at a time, never does.
 - **Next experiment: `diag.sh`** (about 25 min of GPU). Six variants of C, each changing one thing: two unchanged repeats (does C repeat itself?), waves of 32 (no prompt joins while others run, as in the smoke test), chunked prefill off, async scheduling off, and the prefix cache on. `diag_compare.py` compares each with the full run's A_inv and C.
+
+## Diagnosis (diag.sh, job 21016264, 2026-12-22)
+
+| Variant of C | Output tokens | vs A_inv | vs job 21015797's C |
+|---|---|---|---|
+| C_rep1, C_rep2 (unchanged) | 37,636 | 1 [133] | 37 |
+| C_waves32 (no prompt joins mid-run) | 37,636 | 1 [133] | 37 |
+| C_nochunk (chunked prefill off) | 37,636 | 1 [133] | 37 |
+| C_sync (async scheduling off) | 37,636 | 1 [133] | 37 |
+| C_prefix (prefix cache on) | 37,636 | 1 [133] | 37 |
+
+- Every variant gives the same 37,636 tokens, and so did C in job 21015099 and D in job 21015797. Seven batched invariant runs over three jobs agree; job 21015797's C (37,650 tokens, 38 mismatches) is the only outlier.
+- So the smoke-vs-full difference on prompts 4, 9, 11, 17, 23, 24 and 27 came from that one process, not from prompts joining the batch: C_waves32 reproduces the smoke test's conditions and matches the other variants.
+- **Prompt 133 differs from A_inv in every batched invariant run** (all six variants, D, and the outlier), first at token 108. None of chunking, overlapped scheduling, the prefix cache or memory pressure changes it. Some operation still depends on batch size. Next step: rerun prompt 133 at batch 1 and in its batch-32 group with logits saved around token 108, and compare layer by layer.
+- **The outlier is not explained.** In the same job, D and A_inv were normal. Candidates: a kernel picked per process (Triton autotuning, cuBLAS heuristics), a torch.compile cache entry built differently, or the node (g062). Its log, compared with job 21016264's for run C (compile-cache hits vs fresh compiles, autotuning lines), is the cheapest first check. Measuring how often it happens needs repeated runs of C.
+- Throughput: C_prefix 665 tok/s vs C 442: the prefix cache alone makes invariant mode about as fast as B without it (669). C_waves32 is slower (241 tok/s) because each wave waits for its longest request.
 
