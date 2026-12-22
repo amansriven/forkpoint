@@ -24,7 +24,7 @@ REPEATS = 3
 
 
 def ttft(llm, ids) -> float:
-    from vllm.inputs import TokensPrompt
+    from vllm import TokensPrompt
 
     from common import sampling_params
 

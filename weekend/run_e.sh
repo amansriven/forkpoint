@@ -8,7 +8,7 @@ RESULTS=${FORKPOINT_RESULTS:-results}
 PORT=${LMCACHE_PORT:-5555}
 # The disk tier should be on the node's local SSD, not a network filesystem.
 L2_DIR=${LMCACHE_L2_DIR:-${TMPDIR:-/tmp}/forkpoint-lmcache-l2}
-L2_ADAPTER=${LMCACHE_L2_ADAPTER:-"{\"type\": \"fs\", \"base_path\": \"$L2_DIR\"}"}
+L2_ADAPTER=${LMCACHE_L2_ADAPTER:-"{\"type\": \"fs\", \"base_path\": \"$L2_DIR\", \"shared\": true}"}
 mkdir -p "$RESULTS"
 
 SERVER=""

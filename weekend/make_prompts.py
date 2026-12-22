@@ -92,6 +92,15 @@ def main() -> None:
         budget -= len(long_ids) - LONG_CONTEXT_TOKENS
     assert len(long_ids) >= LONG_CONTEXT_TOKENS - 500, len(long_ids)
 
+    # Run D's cache hits depend on every prompt starting with the same tokens.
+    first = prompts[0]["prompt_token_ids"]
+    shared = min(
+        next((i for i, (a, b) in enumerate(zip(first, p["prompt_token_ids"])) if a != b),
+             min(len(first), len(p["prompt_token_ids"])))
+        for p in prompts[1:]
+    )
+    assert shared >= SHARED_PREFIX_TOKENS, f"prompts share only {shared} leading tokens"
+
     DATA.mkdir(exist_ok=True)
     with (DATA / "prompts.jsonl").open("w") as f:
         for p in prompts:
@@ -101,6 +110,7 @@ def main() -> None:
     lengths = sorted(len(p["prompt_token_ids"]) for p in prompts)
     print(f"prompts: {len(prompts)}, length min {lengths[0]}, median {lengths[len(lengths) // 2]}, max {lengths[-1]}")
     print(f"long context: {len(long_ids)} tokens")
+    print(f"shared prefix: {shared} tokens")
     for name in ("prompts.jsonl", "long_context.json"):
         print(f"sha256 {name}: {sha256(DATA / name)}")
 

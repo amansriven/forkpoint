@@ -38,6 +38,23 @@ Record the share of replays that differ from their reference run, the position o
 
 If fewer than two are true, stop and write up the measurements as a short post. The thresholds are judgment calls, so change them before you see results, not after.
 
+**If the verdict is Go but run D is clean** (preemptions and prefix-cache hits above 0, no mismatches against A_inv), vLLM's replay already held up under pressure in this test. Exact replay then stops being a selling point: weeks 5–6 shrink to reusing vLLM's approach and passing the replay exit test, and the project leads with forking and durability. This rule was added on 2026-12-21, before any results.
+
+### Result: Go, 3 of 3 (2026-12-21, Grace A100-PCIE-40GB, job 21015797)
+
+| Criterion | Measured | Threshold |
+|---|---|---|
+| Run D has mismatches against A_inv | 1 of 200 (238 preemptions, 299,296 prefix-cache hits) | ≥ 1 |
+| Invariant mode throughput cost, 1 − C/B | 0.337 (669 → 444 tok/s) | ≥ 0.20 |
+| Full-restart resume / cached resume | 24.6 (1.663 s vs 0.068 s; cold prefill 4.173 s) | ≥ 5 |
+
+The "Go but run D is clean" rule does not apply as written, but its premise needs care. D's one mismatch (prompt 133) is not caused by memory pressure: every batched invariant run differs from A_inv on prompt 133 and only there, with or without pressure, chunking, overlapped scheduling or the prefix cache (`weekend/diag.sh`, job 21016264). So the Go rests on criteria 2 and 3, which are enough on their own. What the test found about exact replay on this A100:
+
+- **One reproducible gap:** prompt 133 comes out differently at batch size 32 than at batch size 1, every time, under every setting tried. Invariant mode leaves at least one operation that depends on batch size.
+- **One rare one-off:** in job 21015797, run C differed from A_inv on 38 prompts instead of 1. Seven later runs of C with identical inputs, and D in the same job, gave the usual result, so something in that one process came out differently.
+
+Exact replay stays a selling point, because stock vLLM does not deliver it here. Weeks 5–6 start from these two cases (details in `weekend/NOTES.md`, "Full run" and "Diagnosis").
+
 ## Milestones
 
 The project is showable from the end of week 3.

@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# The whole weekend test, in order. SMOKE=1 runs 8 prompts per replay run into
-# results-smoke/, to check the pipeline before spending GPU hours.
+# The whole weekend test, in order. SMOKE=1 runs 32 prompts per replay run into
+# results-smoke/, to check the pipeline before spending GPU hours. 32 is the
+# real batch size, and it overfills run D's 260-block cache.
 set -euo pipefail
 cd "$(dirname "$0")"
 PY=${PY:-python}
 if [[ "${SMOKE:-0}" == 1 ]]; then
-  export FORKPOINT_RESULTS=results-smoke; LIMIT=(--limit 8)
+  export FORKPOINT_RESULTS=results-smoke; LIMIT=(--limit 32)
 else
   export FORKPOINT_RESULTS=results; LIMIT=()
 fi
+# vLLM warms up FlashInfer's sampler, which compiles with nvcc, and Grace nodes
+# have none. Every request here is seeded, and vLLM never uses that sampler for
+# seeded requests, so turning it off doesn't change any output.
+export VLLM_USE_FLASHINFER_SAMPLER=0
 mkdir -p "$FORKPOINT_RESULTS"
 # uv-made venvs have no pip, so fall back to uv
 "$PY" -m pip freeze > "$FORKPOINT_RESULTS/pip-freeze.txt" 2>/dev/null \

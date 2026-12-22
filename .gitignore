@@ -3,3 +3,6 @@ __pycache__/
 weekend/data/
 weekend/results-smoke/
 *.log
+.claude/
+weekend/env.tar
+weekend/env.tar.tmp
