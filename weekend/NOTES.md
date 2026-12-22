@@ -45,6 +45,7 @@ These are rough estimates from first principles, not measurements. The smoke tes
 - The first 32 prompts take 94 shared blocks plus 237 of their own, 331 in all, leaving 69 for output. Outputs averaged 163 tokens, but requests finish at different times and free their blocks, so the estimate above (590 blocks at 128 tokens each) assumed more overlap than happens.
 - The admission check (`scheduler_reserve_full_isl`, on by default) covers the prompt only, not the output, so a smaller cache still admits requests and then preempts them as they grow.
 - Run D now gets 256 blocks: 4,096 tokens, exactly one `max_model_len` request. The longest request needs 198. 256 is below the 331 the first 32 prompts need, so the cache is full from the first step, and an output block that no finished request has freed has to come from preempting another request.
+- **256 failed at startup** (job 21015099): "To serve at least one request with the model's max seq len (4096), 0.56 GiB KV cache is needed, which is larger than the available KV cache memory (0.56 GiB) ... estimated maximum model length is 4080", which is 255 blocks: vLLM keeps one block back. Run D now gets **260**, four blocks of margin; still far below the 331 needed at the start.
 - The plan allowed this before any results: README step "lower the block count with `--small-cache-blocks`". No threshold changed.
 
 ## Smoke test size (2026-12-21, computed from data/prompts.jsonl)

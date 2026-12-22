@@ -12,7 +12,7 @@ The setup is Qwen3-8B on one A100 (Grace), with 200 prompts and a fixed seed for
 | A_inv | One request at a time, invariant mode on | – (reference for C and D) |
 | B | 32 at once, invariant mode off | A |
 | C | 32 at once, invariant mode on | A_inv |
-| D | Run C plus prefix-cache hits and a 256-block cache, which forces preemption | A_inv |
+| D | Run C plus prefix-cache hits and a 260-block cache, which forces preemption | A_inv |
 | E | Resume a 32,000-token context: cached, cold, and after restarts with and without LMCache | – |
 
 A_inv isn't in the original plan. Batch-invariant kernels are different kernels, so they can change the output even at batch size 1. Comparing C with A would count that change as a batching mismatch.

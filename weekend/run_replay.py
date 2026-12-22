@@ -29,12 +29,13 @@ RUNS = {
               note="run C plus prefix-cache hits and a cache small enough to force preemption"),
 }
 
-# Run D's KV cache, in 16-token blocks: REPLAY_MAX_MODEL_LEN / 16, the least
-# that still holds one full-length request (the longest prompt plus 512 output
-# tokens needs 198). The first 32 prompts need 331 blocks before any output, so
-# the scheduler admits fewer and every new output block must come from another
-# request. 400 left 69 blocks free, and the 2026-12-21 smoke run never preempted.
-SMALL_CACHE_BLOCKS = 256
+# Run D's KV cache, in 16-token blocks. vLLM keeps one block back, so 256
+# held only 4,080 tokens and vLLM refused to start with max_model_len 4096;
+# 260 leaves a few blocks of margin. The longest request here needs 198. The
+# first 32 prompts need 331 blocks before any output, so the cache is full from
+# the first step and output blocks have to come from preempting other requests.
+# 400 left 69 blocks free, and the 2026-12-21 smoke run never preempted.
+SMALL_CACHE_BLOCKS = 260
 
 
 def main() -> None:
