@@ -81,3 +81,14 @@ The available allocations are Grace and FASTER, not ACES, so the test moves from
 - Grace rejects jobs that don't set `--ntasks`.
 - **FlashInfer's sampler is off** (`VLLM_USE_FLASHINFER_SAMPLER=0` in `run_all.sh`). The first smoke test (job 21013104) failed in vLLM's warm-up because FlashInfer compiles with `nvcc`, which the node lacks. In vLLM 0.33.0, `sample()` in `v1/worker/gpu/sample/sampler.py` skips that sampler for any batch with a per-request seed. All requests here are seeded, so results are unaffected.
 - That same file samples from each request's seed and token position. This is what week 5's first item plans to build, so check how far vLLM's version already goes before writing one.
+
+## Full run (job 21015797, node g062, 2026-12-21): what replay mismatches tell us
+
+- Summary in `results/summary.md` on Grace, copied to `results-21015797/`. Verdict Go, 3 of 3; numbers in `plan.md`.
+- Mismatches against the reference: B vs A 111/200 (normal kernels, expected); **C vs A_inv 38/200**; D vs A_inv 1/200 (prompt 133, also in C's list); A_inv vs A 107/200 (expected).
+- Across jobs (smoke 21014092 on g060 vs full run on g062, first 32 prompts): A 0/32 differ, A_inv 0/32 differ, **C 7/32 differ** (4, 9, 11, 17, 23, 24, 27), and those 7 are exactly C's mismatches against A_inv in the full run. Smoke C matched A_inv on all 32.
+- C's total output also changed between two full-run jobs with identical inputs: 37,636 tokens (job 21015099) and 37,650 (job 21015797). That job's C outputs were overwritten, so only the totals can be compared.
+- So one request at a time is exact across processes and nodes, and 32 at once is not, with or without memory pressure. What changes the first 32 prompts' output between smoke and full run is what else is in the batch: in the full run, prompts 33–200 join as earlier ones finish, so their prefills share steps with the first 32's decodes. In D, the prefix cache shrinks those prefills to a few blocks, which may be why D mismatched less than C.
+- Not yet known: whether the trigger is mixed prefill/decode steps, chunked prefill (C prefills up to 32 × ~1,536 tokens with no prefix cache), or something that varies between runs (the 37,636 vs 37,650 totals suggest scheduling or kernel choice is not fixed even with identical inputs). vLLM tunes invariant mode for Ada, Hopper and Blackwell, not the A100, so the result may also be A100-specific.
+- Cheapest next experiment (about 30 min of GPU): run C twice more on the same 200 prompts to measure run-to-run variation, then once each with `max_num_batched_tokens` large enough that no prompt is chunked and with async scheduling off. Compare each to A_inv.
+

@@ -40,6 +40,16 @@ If fewer than two are true, stop and write up the measurements as a short post. 
 
 **If the verdict is Go but run D is clean** (preemptions and prefix-cache hits above 0, no mismatches against A_inv), vLLM's replay already held up under pressure in this test. Exact replay then stops being a selling point: weeks 5–6 shrink to reusing vLLM's approach and passing the replay exit test, and the project leads with forking and durability. This rule was added on 2026-12-21, before any results.
 
+### Result: Go, 3 of 3 (2026-12-21, Grace A100-PCIE-40GB, job 21015797)
+
+| Criterion | Measured | Threshold |
+|---|---|---|
+| Run D has mismatches against A_inv | 1 of 200 (238 preemptions, 299,296 prefix-cache hits) | ≥ 1 |
+| Invariant mode throughput cost, 1 − C/B | 0.337 (669 → 444 tok/s) | ≥ 0.20 |
+| Full-restart resume / cached resume | 24.6 (1.663 s vs 0.068 s; cold prefill 4.173 s) | ≥ 5 |
+
+The "Go but run D is clean" rule does not apply. But the cause of failure is not the one run D was built to find: **run C, with no memory pressure, mismatched A_inv on 38 of 200 prompts**, and D's one mismatch (prompt 133) is one of C's 38. Stock vLLM's invariant mode is not reliably exact on this A100 even without pressure; preemption and prefix caching added nothing measurable. Exact replay stays a selling point, and weeks 5–6 start by finding the cause (see `weekend/NOTES.md`, "Full run").
+
 ## Milestones
 
 The project is showable from the end of week 3.
