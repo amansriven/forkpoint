@@ -4,8 +4,11 @@ Written from the model's definition, not by wrapping HuggingFace, so the engine
 owns every operation that can change a token. Parameter names match the
 checkpoint's, so weights load straight from its safetensors files.
 
-For now each sequence keeps its own contiguous KV cache (ContiguousKV). The
-block allocator replaces that in the next step.
+The model reads and writes its KV cache through a small interface (see
+forkpoint/kv.py): `length`, `prepare(num_new)` once per pass, then
+`update(layer, k, v)` per layer, which stores the new keys and values and
+returns all of the sequence's. PagedKV keeps them in shared blocks;
+ContiguousKV in one tensor per layer.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from forkpoint.kv import ContiguousKV, PagedKV
 
 
 @dataclass(frozen=True)
@@ -93,26 +98,6 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
     return x * cos + rotated * sin
 
 
-class ContiguousKV:
-    """One sequence's KV cache: per layer, keys and values of shape [kv_heads, S, head_dim]."""
-
-    def __init__(self, num_layers: int) -> None:
-        self.k: list[torch.Tensor | None] = [None] * num_layers
-        self.v: list[torch.Tensor | None] = [None] * num_layers
-
-    @property
-    def length(self) -> int:
-        return 0 if self.k[0] is None else self.k[0].shape[1]
-
-    def append(self, layer: int, k: torch.Tensor, v: torch.Tensor):
-        if self.k[layer] is None:
-            self.k[layer], self.v[layer] = k, v
-        else:
-            self.k[layer] = torch.cat((self.k[layer], k), dim=1)
-            self.v[layer] = torch.cat((self.v[layer], v), dim=1)
-        return self.k[layer], self.v[layer]
-
-
 class Attention(nn.Module):
     def __init__(self, cfg: Qwen3Config, layer: int) -> None:
         super().__init__()
@@ -128,14 +113,14 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                kv: ContiguousKV) -> torch.Tensor:
+                kv: PagedKV | ContiguousKV) -> torch.Tensor:
         """x: [T, hidden], the newest T tokens of one sequence."""
         t = x.shape[0]
         q = self.q_norm(self.q_proj(x).view(t, self.heads, self.head_dim)).transpose(0, 1)
         k = self.k_norm(self.k_proj(x).view(t, self.kv_heads, self.head_dim)).transpose(0, 1)
         v = self.v_proj(x).view(t, self.kv_heads, self.head_dim).transpose(0, 1)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-        k, v = kv.append(self.layer, k, v)  # now [kv_heads, S, head_dim], S = past + t
+        k, v = kv.update(self.layer, k, v)  # now [kv_heads, S, head_dim], S = past + t
 
         groups = self.heads // self.kv_heads
         k = k.repeat_interleave(groups, dim=0)
@@ -193,7 +178,7 @@ class Qwen3(nn.Module):
         return ContiguousKV(self.cfg.num_hidden_layers)
 
     @torch.inference_mode()
-    def forward(self, token_ids: torch.Tensor, kv: ContiguousKV,
+    def forward(self, token_ids: torch.Tensor, kv: PagedKV | ContiguousKV,
                 last_only: bool = True) -> torch.Tensor:
         """Run the newest tokens of one sequence, appending them to kv.
 
@@ -201,6 +186,7 @@ class Qwen3(nn.Module):
         if last_only, else [T, vocab].
         """
         start = kv.length
+        kv.prepare(token_ids.shape[0])
         positions = torch.arange(start, start + token_ids.shape[0], device=token_ids.device)
         x = self.model.embed_tokens(token_ids)
         cos, sin = rope_cos_sin(positions, self.cfg.head_dim, self.cfg.rope_theta, x.dtype)
@@ -236,12 +222,14 @@ class Qwen3(nn.Module):
 
 
 def greedy(model: Qwen3, prompt: list[int], max_new_tokens: int,
-           stop_ids: set[int] = frozenset(), device: str | torch.device = "cpu") -> list[int]:
+           stop_ids: set[int] = frozenset(), device: str | torch.device = "cpu",
+           kv: PagedKV | ContiguousKV | None = None) -> list[int]:
     """Greedy decoding of one sequence: the prompt in one pass, then one token at a time.
 
-    Returns the new tokens, including the stop token if one was produced.
+    Returns the new tokens, including the stop token if one was produced. With
+    kv given, continues from what it already holds and leaves it filled.
     """
-    kv = model.new_kv()
+    kv = model.new_kv() if kv is None else kv
     logits = model(torch.tensor(prompt, device=device), kv)
     out: list[int] = []
     for _ in range(max_new_tokens):
