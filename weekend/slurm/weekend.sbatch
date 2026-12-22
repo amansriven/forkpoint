@@ -2,6 +2,7 @@
 # Submit from the repo root, with your account number from `myproject`:
 #   Smoke test first:  SMOKE=1 sbatch --account=ACCOUNT --time=02:00:00 weekend/slurm/weekend.sbatch
 #   Full run:          sbatch --account=ACCOUNT weekend/slurm/weekend.sbatch
+#   Another script:    RUN_SCRIPT=diag.sh sbatch --account=ACCOUNT --time=01:00:00 weekend/slurm/weekend.sbatch
 #
 # Written for TAMU HPRC Grace (A100). Pass the account on the command line, so
 # it stays out of this public repo. Partition and gres come from HPRC training
@@ -31,4 +32,4 @@ time ./stage_env.sh "$ENV_DIR"
 export PY="$ENV_DIR/.venv/bin/python"
 export PATH="$ENV_DIR/.venv/bin:$PATH"
 ./preflight.sh
-./run_all.sh
+./"${RUN_SCRIPT:-run_all.sh}"

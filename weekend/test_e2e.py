@@ -152,6 +152,26 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(crits["Run D has mismatches"]["value"], 2)  # seeds 1000 and 1004
             self.assertIn("**Verdict: Go**", (results / "summary.md").read_text())
 
+            # diag.sh: every variant of C runs, writes under its own name, and
+            # leaves the full run's C alone. The fake model ignores the options,
+            # so every variant matches A_inv and C exactly.
+            diag = tmp / "diag"
+            p = subprocess.run(["bash", "diag.sh"], cwd=HERE, capture_output=True, text=True,
+                               env={**env, "PY": sys.executable, "BASELINE": str(results),
+                                    "FORKPOINT_RESULTS": str(diag)})
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertNotIn("FAILED", p.stdout)
+            variants = ["C_nochunk", "C_prefix", "C_rep1", "C_rep2", "C_sync", "C_waves32"]
+            self.assertEqual(sorted(f.stem for f in diag.glob("*.jsonl")), variants)
+            rows = [l.split() for l in (diag / "compare.txt").read_text().splitlines()
+                    if l.split() and l.split()[0] in variants]
+            self.assertEqual(len(rows), 6)
+            self.assertTrue(all(r[2:5] == ["0", "0", "0"] for r in rows), rows)
+            self.assertEqual(json.loads((diag / "C_waves32.json").read_text())["waves"], 32)
+            args = json.loads((diag / "C_nochunk.json").read_text())["engine_args"]
+            self.assertIs(args["enable_chunked_prefill"], False)
+            self.assertIs(json.loads((diag / "C_prefix.json").read_text())["prefix_cache"], True)
+
 
 if __name__ == "__main__":
     unittest.main()
