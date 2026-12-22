@@ -89,3 +89,17 @@ def test_decode_matches_full_pass(setup):
         step = ours(torch.tensor([prompt[i]]), kv)
         assert (step - full[i]).abs().max().item() < 1e-3
     assert kv.length == len(prompt)
+
+
+def test_engine_matches_hf(setup):
+    """The batched engine, with its fixed-shape kernels, still gives HuggingFace's
+    greedy tokens, all prompts at once."""
+    from forkpoint.scheduler import Engine, SamplingParams
+
+    hf, ours, stop, ids, tok = setup
+    e = Engine(ours, num_blocks=200, max_batch_tokens=128)
+    reqs = [e.add(p, SamplingParams(max_new_tokens=NEW_TOKENS, stop_ids=frozenset(stop))) for p in ids]
+    e.run()
+    for prompt, r in zip(ids, reqs, strict=True):
+        want = hf_greedy(hf, prompt, stop)
+        assert r.output == want, f"want: {tok.decode(want)!r}\n got: {tok.decode(r.output)!r}"

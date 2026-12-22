@@ -80,14 +80,15 @@ def test_copy_on_write_keeps_the_other_side_intact():
     parent = p.new_table()
     parent.grow(6, p)  # blocks 0 (full), 1 (2 of 4)
     for layer in range(2):
-        p.k[layer][1].fill_(7.0)
+        p.k[layer][:, p.block_slots(parent.blocks[1])] = 7.0
     child = parent.fork(6)
     shared = parent.blocks[1]
     child.grow(1, p)  # writes into the shared partial block: must copy it
     assert child.blocks[0] == parent.blocks[0]  # full block still shared
     assert child.blocks[1] != shared and parent.blocks[1] == shared
     assert p.allocator.refcount[shared] == 1
-    assert all(bool((p.k[layer][child.blocks[1]] == 7.0).all()) for layer in range(2))
+    assert all(bool((p.k[layer][:, p.block_slots(child.blocks[1])] == 7.0).all())
+               for layer in range(2))
     p.allocator.check([parent, child])
 
 

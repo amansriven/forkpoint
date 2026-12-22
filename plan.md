@@ -65,9 +65,11 @@ The project is showable from the end of week 3.
   - 2026-12-22: `forkpoint/model.py`, checked by `tests/test_model_vs_hf.py`. In float32 on the CPU, prompt logits are bit-identical to HuggingFace's eager attention and greedy tokens match on 5 prompts of 4 to 424 tokens. bfloat16 also matched on all 5, on the CPU and on the Mac's GPU (MPS).
 - [x] Write the block allocator with reference counts, and a block table per session
   - 2026-12-22: `forkpoint/kv.py`. A fork shares its parent's blocks and copies a shared, partly filled last block before writing to it. Growth is all or nothing, so a full pool leaves a session unchanged. On Qwen3-0.6B the paged cache gives bit-identical logits to a contiguous one at block sizes 1, 7 and 16, and a fork mid-block continues exactly as a fresh run of the same calls (`tests/test_kv.py`, `tests/test_paged_model.py`). Attention still runs one sequence at a time; batching comes with the scheduler.
-- [ ] Write the scheduler: requests join and leave the batch at every step
+- [x] Write the scheduler: requests join and leave the batch at every step
+  - 2026-12-22: `forkpoint/scheduler.py` (token budget, chunked prefill, preemption with recompute, sampling seeded by request and position) on `forkpoint/runner.py`, which keeps every kernel's shape independent of the batch: token-wise work on fixed 32-row tiles, attention per query over fixed 128-key tiles with a float32 online softmax, rotary values from a table. The batched engine still gives HuggingFace's greedy tokens on step 1's prompts.
 - [ ] Add a streaming HTTP API
 - [ ] **Exit test:** 32 mixed-length requests at once all match their solo output on the test prompts
+  - 2026-12-22: passes (`tests/test_scheduler.py`): 32 requests of 3 to 300 tokens, half greedy and half sampled, give the same tokens and bit-identical logits as alone, all at once with chunked prefill, under a 40-block pool that forces preemption, and arriving three per step. Passes on the CPU in float32 and on the Mac's GPU in bfloat16. Running the MLP on an unpadded batch makes it fail on both, by logits while the tokens still match. Ticked when the HTTP API is in, since the exit test closes weeks 1-2.
 
 ### Week 3: forking (first showable version)
 
@@ -104,6 +106,8 @@ The project is showable from the end of week 3.
 **Cache blocks go in plain append-only files, not Talus.** A 16-token block is about 2.25 MiB, and an LSM tree would keep rewriting it during compaction. Talus can hold the session index: which session owns which block, and where it sits on disk.
 
 **Forks must never see discarded text.** A [2026 paper](https://arxiv.org/pdf/2608.15939) found that when a session keeps its old cache after a rollback, the model still acts on the deleted branch. This happened in 25 of 45 test cases, even through LangGraph's own time-travel feature. vLLM and SGLang avoid it by matching the cache to the request text. This design keeps session handles, so it needs an explicit test for the bug.
+
+**Batch invariance by fixed shapes.** A kernel whose shape depends on the batch can round differently for the same row: on the Mac, a matrix multiply's row changes between 1 and 2 rows on the CPU, and from 16 rows in bfloat16 on the GPU. The runner pads token-wise work to fixed tiles and runs attention per query over fixed key tiles, so chunked prefill, batching and recompute after preemption can't change a token. The cost is padding: a lone decoding session still runs a 32-row tile.
 
 **Python first.** Write the scheduler and cache manager in Python and PyTorch. Move a part to C++ only if profiling shows it is the bottleneck.
 

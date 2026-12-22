@@ -131,11 +131,16 @@ class BlockTable:
 
 
 class KVPool:
-    """Keys and values for every block: per layer, [num_blocks, block_size, kv_heads, head_dim]."""
+    """Keys and values for every block: per layer, [kv_heads, num_blocks * block_size, head_dim].
+
+    Token slots are numbered block * block_size + offset. Heads come first, so
+    gathering any set of slots gives [kv_heads, ..., head_dim], the layout
+    attention multiplies by without copying.
+    """
 
     def __init__(self, num_layers: int, num_blocks: int, block_size: int, kv_heads: int,
                  head_dim: int, dtype: torch.dtype, device: str | torch.device = "cpu") -> None:
-        shape = (num_blocks, block_size, kv_heads, head_dim)
+        shape = (kv_heads, num_blocks * block_size, head_dim)
         self.k = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)]
         self.v = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(num_layers)]
         self.block_size = block_size
@@ -150,10 +155,14 @@ class KVPool:
     def new_table(self) -> BlockTable:
         return BlockTable(self.allocator, self.block_size)
 
+    def block_slots(self, block: int) -> slice:
+        return slice(block * self.block_size, (block + 1) * self.block_size)
+
     def copy_block(self, src: int, dst: int) -> None:
+        s, d = self.block_slots(src), self.block_slots(dst)
         for layer in range(len(self.k)):
-            self.k[layer][dst].copy_(self.k[layer][src])
-            self.v[layer][dst].copy_(self.v[layer][src])
+            self.k[layer][:, d] = self.k[layer][:, s]
+            self.v[layer][:, d] = self.v[layer][:, s]
 
 
 class PagedKV:
@@ -175,24 +184,19 @@ class PagedKV:
         self.table.grow(num_new, self.pool)
         self._count = num_new
         bs = self.pool.block_size
-        pos = torch.arange(self._start, self._start + num_new)
         blocks = torch.tensor(self.table.blocks, dtype=torch.long)
+        everything = (blocks[:, None] * bs + torch.arange(bs)).reshape(-1)[: self.table.num_tokens]
         dev = self.pool.k[0].device
-        self._slot_block = blocks[pos // bs].to(dev)
-        self._slot_offset = (pos % bs).to(dev)
-        self._read_blocks = blocks.to(dev)
+        self._read_slots = everything.to(dev)
+        self._write_slots = self._read_slots[self._start:]
 
     def update(self, layer: int, k: torch.Tensor, v: torch.Tensor):
         """Write the new tokens' k, v ([kv_heads, t, head_dim]) and return all of
         this session's keys and values, [kv_heads, S, head_dim]."""
         kp, vp = self.pool.k[layer], self.pool.v[layer]
-        kp[self._slot_block, self._slot_offset] = k.transpose(0, 1)
-        vp[self._slot_block, self._slot_offset] = v.transpose(0, 1)
-        s = self.table.num_tokens
-        shape = (-1,) + kp.shape[2:]
-        k_all = kp[self._read_blocks].reshape(shape)[:s]
-        v_all = vp[self._read_blocks].reshape(shape)[:s]
-        return k_all.transpose(0, 1), v_all.transpose(0, 1)
+        kp[:, self._write_slots] = k
+        vp[:, self._write_slots] = v
+        return kp[:, self._read_slots], vp[:, self._read_slots]
 
     def fork(self, num_tokens: int | None = None) -> PagedKV:
         return PagedKV(self.pool, self.table.fork(num_tokens))
