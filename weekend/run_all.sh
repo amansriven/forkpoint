@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The whole weekend test, in order. SMOKE=1 runs 32 prompts per replay run into
-# results-smoke/, to check the pipeline before spending GPU hours. Fewer than
-# that can fit in run D's 400-block cache, so it would never preempt.
+# results-smoke/, to check the pipeline before spending GPU hours. 32 is the
+# real batch size, and it overfills run D's 256-block cache.
 set -euo pipefail
 cd "$(dirname "$0")"
 PY=${PY:-python}
