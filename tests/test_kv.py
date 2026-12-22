@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from forkpoint.kv import BlockAllocator, BlockTable, KVPool, OutOfBlocks
+from forkpoint.kv import BlockAllocator, KVPool, OutOfBlocks
 
 
 def pool(num_blocks=8, block_size=4):
