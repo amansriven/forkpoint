@@ -136,6 +136,8 @@ def add_routes(app: FastAPI, *, worker, new_session, tokenizer,
         max_new = body.max_completion_tokens or body.max_tokens or 2048
         created, cid = int(time.time()), "chatcmpl-" + uuid.uuid4().hex[:24]
 
+        worker.admit(body.n)  # all or none, before any session is created
+
         def start(i: int):
             s, durable = new_session(ids, seed=body.seed + i, temperature=body.temperature,
                                      top_k=body.top_k, top_p=body.top_p)

@@ -219,3 +219,58 @@ def test_fork_and_append_errors(client):
     assert client.post(f"/sessions/{sid}/append", json={}).status_code == 422
     assert client.post(f"/sessions/{sid}/append", json={"text": "a", "ids": [1]}).status_code == 422
     assert client.post("/sessions/nope/append", json={"ids": [1]}).status_code == 404
+
+
+@pytest.fixture
+def small(parts):
+    """A server with room for one running and two waiting generations."""
+    model, tok = parts
+    engine = Engine(model, num_blocks=200, max_seqs=1)
+    template = "{% for m in messages %}{{ m.content }}{% endfor %}"
+    with TestClient(make_app(engine, tok, {151645, 151643}, template, max_queue=2)) as c:
+        yield c
+
+
+def chat(client, **body):
+    return client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2, **body})
+
+
+def test_a_full_queue_refuses_at_once(small):
+    """Past the limit: a 503 that starts nothing and leaves the session usable.
+    Accepted requests are unaffected, and their places come back."""
+    sids = [new_session(small, prompt_ids=[i + 1, i + 2], seed=i) for i in range(4)]
+    results = {}
+
+    def go(i):
+        results[i] = stream(small, sids[i], max_new_tokens=25, stop_ids=[])[0]
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    while stats(small)["generations_open"] < 3:
+        pass
+    r = small.post(f"/sessions/{sids[3]}/generate", json={"max_new_tokens": 1})
+    c = chat(small)
+    still = stats(small)
+    for t in threads:
+        t.join()
+    assert r.status_code == c.status_code == 503 and r.headers["retry-after"] == "1"
+    assert still["generations_open"] == 3 and still["sessions"] == 4  # chat created none
+    assert all(len(results[i]) == 25 for i in range(3))
+    assert not small.get(f"/sessions/{sids[3]}").json()["busy"]
+    assert len(stream(small, sids[3], max_new_tokens=2, stop_ids=[])[0]) == 2
+    assert stats(small)["generations_open"] == 0
+
+
+def test_places_come_back_however_a_generation_ends(small):
+    # n choices are admitted together or not at all.
+    assert chat(small, n=4).status_code == 503 and stats(small)["sessions"] == 0
+    assert chat(small, n=3).status_code == 200
+    assert chat(small, stop=["a", "e", "i", "o", " "], max_tokens=30).status_code == 200  # cancelled early
+    # A generation that fails: its session needs more blocks than the pool has.
+    sid = new_session(small, prompt_ids=list(range(200 * 16 + 1)))
+    with pytest.raises(AssertionError, match="error"):
+        stream(small, sid, max_new_tokens=1)
+    assert stats(small)["generations_open"] == 0
+    assert chat(small, n=3).status_code == 200

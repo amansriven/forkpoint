@@ -35,6 +35,10 @@ sync per step, for all the sessions in it. On startup the log is replayed to
 rebuild the sessions. Full cache blocks are saved in the background
 (forkpoint/blockstore.py), so a session's first call after a restart loads its
 cache, and recomputes only what is missing.
+
+The server takes on as many generations as the engine runs at once plus
+`--max-queue` waiting ones. Past that it answers 503 at once, before anything
+is created or logged, so a burst can't pile up without limit.
 """
 
 from __future__ import annotations
@@ -136,14 +140,21 @@ def recover(records: list[Record]) -> dict[str, Session]:
     return sessions
 
 
+class Overloaded(RuntimeError):
+    """The queue is full. Nothing was started; try again later."""
+
+
 class EngineThread:
     """Owns the engine, the sessions and the token log; nothing else changes them.
 
     Everything it says to a handler goes through the outbox, which is emptied
     only after the log's commit: no client hears of something a crash could undo."""
 
-    def __init__(self, engine: Engine, log: TokenLog | None = None) -> None:
+    def __init__(self, engine: Engine, log: TokenLog | None = None, max_queue: int = 128) -> None:
         self.engine, self.log = engine, log
+        self.max_open = engine.max_seqs + max_queue
+        self.open = 0  # generations accepted and not finished
+        self._open_lock = threading.Lock()
         self.sessions = recover(log.recovered) if log is not None else {}
         if log is not None:
             log.recovered = []
@@ -184,8 +195,21 @@ class EngineThread:
         self.inbox.put(job)
         return fut
 
+    def admit(self, n: int = 1) -> None:
+        """Take n places for generations, or raise Overloaded and take none.
+        Each place must be followed by a submit(), which gives it back at the end."""
+        with self._open_lock:
+            if self.open + n > self.max_open:
+                raise Overloaded(f"the server is full: {self.open} generations running or waiting, "
+                                 f"{self.max_open} allowed")
+            self.open += n
+
+    def _release(self) -> None:
+        with self._open_lock:
+            self.open -= 1
+
     def submit(self, session: Session, params: SamplingParams, reuse: bool = False) -> asyncio.Queue:
-        """Continue a session. This thread logs each token before sending it,
+        """Continue a session that was admitted. This thread logs each token before sending it,
         so neither a crash nor a client that goes away loses any. The
         queue gets ("start", tokens reused from cache), ("token", id) items,
         then ("done", reason), or an exception.
@@ -206,6 +230,7 @@ class EngineThread:
                 req = e.add(tokens, params, cache_key=session.id)
             except Exception as exc:  # report it to the caller, keep serving
                 session.busy = False
+                self._release()
                 self._outbox.append((loop, (out.put_nowait, exc)))
             else:
                 self._listeners[req.id] = (loop, out, session)
@@ -253,6 +278,7 @@ class EngineThread:
         loop, out, s = self._listeners[rid]
         if not (isinstance(item, tuple) and item[0] == "token"):
             s.busy = False
+            self._release()
             del self._listeners[rid]
         self._outbox.append((loop, (out.put_nowait, item)))
 
@@ -335,10 +361,11 @@ def _settle(fut: asyncio.Future, result, exc) -> None:
 
 
 def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str | None = None,
-             model_name: str = "forkpoint", log: TokenLog | None = None) -> FastAPI:
+             model_name: str = "forkpoint", log: TokenLog | None = None,
+             max_queue: int = 128) -> FastAPI:
     from forkpoint import openai_api
 
-    worker = EngineThread(engine, log)
+    worker = EngineThread(engine, log, max_queue)
     sessions = worker.sessions
     vocab_size = engine.runner.model.cfg.vocab_size
 
@@ -353,6 +380,10 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
     @app.exception_handler(LogFailed)
     async def log_failed(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=503)
+
+    @app.exception_handler(Overloaded)
+    async def overloaded(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=503, headers={"Retry-After": "1"})
 
     def get(sid: str) -> Session:
         s = sessions.get(sid)
@@ -440,6 +471,7 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
             return {"blocks_total": a.num_blocks, "blocks_used": a.num_blocks - a.num_free,
                     "block_size": engine.pool.block_size, "parked_caches": len(engine.cache),
                     "tokens_run": engine.tokens_run, "evictions": engine.evictions,
+                    "generations_open": worker.open, "generations_allowed": worker.max_open,
                     "sessions": len(sessions), "tokens_restored": engine.tokens_restored,
                     "log_commits": log.commits if log is not None else None,
                     "block_store": engine.store.stats() if engine.store is not None else None}
@@ -451,6 +483,7 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
         with s.lock:
             if s.busy:
                 raise HTTPException(409, "this session is already generating")
+            worker.admit()
             s.busy = True
         st = s.settings
         params = SamplingParams(max_new_tokens=body.max_new_tokens, temperature=st.temperature,
@@ -570,6 +603,8 @@ def arguments() -> argparse.ArgumentParser:
     ap.add_argument("--num-blocks", type=int, default=2048)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--max-queue", type=int, default=128,
+                    help="generations that may wait for a place in the batch; more get a 503")
     ap.add_argument("--data-dir", type=Path, help="keep sessions here, so they survive a crash "
                     "(default: in memory only)")
     ap.add_argument("--sync", choices=sorted(tokenlog.SYNCS), default="full",
@@ -598,7 +633,8 @@ def main(args: argparse.Namespace) -> None:
             args.data_dir, engine, {"model": args.model, "revision": args.revision,
                                     "dtype": args.dtype, "device": args.device},
             args.sync, not args.no_block_store, int(args.max_block_gib * 2**30))
-    uvicorn.run(make_app(engine, tokenizer, stop_ids, template, model_name=args.model, log=log),
+    uvicorn.run(make_app(engine, tokenizer, stop_ids, template, model_name=args.model, log=log,
+                         max_queue=args.max_queue),
                 host=args.host, port=args.port)
 
 

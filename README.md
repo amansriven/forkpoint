@@ -64,6 +64,8 @@ Fork with one tool result changed
 | `POST /sessions/{id}/replay` | Planned: regenerate from a token and report the first mismatch |
 | `GET /sessions/{id}/tree` | Planned: list its branches and where each one split |
 
+When the engine is full and `--max-queue` generations (128 by default) are already waiting, `generate` and `chat/completions` answer 503 with `Retry-After`, and nothing is started. `GET /stats` shows how many are open.
+
 ## Out of scope
 
 Multiple GPUs, quantization, speculative decoding, swapping to CPU memory, a web interface, and any model family other than Qwen3.
