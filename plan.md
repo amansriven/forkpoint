@@ -61,18 +61,27 @@ The project is showable from the end of week 3.
 
 ### Weeks 1–2: core engine
 
-- [ ] Load Qwen3-0.6B in PyTorch and match HuggingFace greedy output token for token
-- [ ] Write the block allocator with reference counts, and a block table per session
-- [ ] Write the scheduler: requests join and leave the batch at every step
-- [ ] Add a streaming HTTP API
-- [ ] **Exit test:** 32 mixed-length requests at once all match their solo output on the test prompts
+- [x] Load Qwen3-0.6B in PyTorch and match HuggingFace greedy output token for token
+  - 2026-12-22: `forkpoint/model.py`, checked by `tests/test_model_vs_hf.py`. In float32 on the CPU, prompt logits are bit-identical to HuggingFace's eager attention and greedy tokens match on 5 prompts of 4 to 424 tokens. bfloat16 also matched on all 5, on the CPU and on the Mac's GPU (MPS).
+- [x] Write the block allocator with reference counts, and a block table per session
+  - 2026-12-22: `forkpoint/kv.py`. A fork shares its parent's blocks and copies a shared, partly filled last block before writing to it. Growth is all or nothing, so a full pool leaves a session unchanged. On Qwen3-0.6B the paged cache gives bit-identical logits to a contiguous one at block sizes 1, 7 and 16, and a fork mid-block continues exactly as a fresh run of the same calls (`tests/test_kv.py`, `tests/test_paged_model.py`). Attention still runs one sequence at a time; batching comes with the scheduler.
+- [x] Write the scheduler: requests join and leave the batch at every step
+  - 2026-12-22: `forkpoint/scheduler.py` (token budget, chunked prefill, preemption with recompute, sampling seeded by request and position) on `forkpoint/runner.py`, which keeps every kernel's shape independent of the batch: token-wise work on fixed 32-row tiles, attention per query over fixed 128-key tiles with a float32 online softmax, rotary values from a table. The batched engine still gives HuggingFace's greedy tokens on step 1's prompts.
+- [x] Add a streaming HTTP API
+  - 2026-12-22: `forkpoint/server.py` (`python -m forkpoint.server`): `POST /sessions`, `POST /sessions/{id}/generate` streaming server-sent events, `GET /sessions/{id}`. A session is its token log; the engine thread appends each token before sending it, so a client that disconnects loses nothing. A session continued in two calls gives exactly the tokens of one longer call, and concurrent sessions match their solo output (`tests/test_server.py`). Each call recomputes the session's cache from the log; keeping it between calls comes with forking.
+- [x] **Exit test:** 32 mixed-length requests at once all match their solo output on the test prompts
+  - 2026-12-22: passes (`tests/test_scheduler.py`): 32 requests of 3 to 300 tokens, half greedy and half sampled, give the same tokens and bit-identical logits as alone, all at once with chunked prefill, under a 40-block pool that forces preemption, and arriving three per step. Passes on the CPU in float32 and on the Mac's GPU in bfloat16. Running the MLP on an unpadded batch makes it fail on both, by logits while the tokens still match.
 
 ### Week 3: forking (first showable version)
 
-- [ ] Fork by copying the block table and raising reference counts
-- [ ] Copy a partly filled block only when a branch first writes to it
-- [ ] Connect Ledger: fork a failed run, change one tool result, compare outcomes
-- [ ] **Exit test:** 20 branches from one 32,000-token session store the shared prefix once
+- [x] Fork by copying the block table and raising reference counts
+  - 2026-12-27: a session's cache now outlives the call that built it: when a request finishes, its blocks are parked under the session's id with the tokens they hold, and the next call runs only the tokens past the longest shared prefix (`Engine.fork_cache`, `forkpoint/scheduler.py`). Parked caches are disposable: when the pool is short, the least recently used are freed before anything is preempted, and a session whose cache is gone recomputes it from its log. API: `POST /sessions/{id}/fork`, `/append`, `DELETE /sessions/{id}`, `GET /stats`. Every fork test compares against a fresh engine given the same tokens, by tokens and bit-identical logits (`tests/test_fork.py`, `tests/test_server.py`).
+- [x] Copy a partly filled block only when a branch first writes to it
+  - 2026-12-27: forking copies no keys or values; a branch copies a shared, partly filled last block on its first write. Twelve branches cut at block boundaries, mid-block, inside the prompt and at the end, running alongside a parent that keeps writing into the blocks it shares, all match fresh runs, in either order. Disabling the copy makes a later branch read a block its sibling overwrote, and the test fails.
+- [x] Connect Ledger: fork a failed run, change one tool result, compare outcomes
+  - 2026-12-27: `POST /v1/chat/completions` (OpenAI-compatible, `forkpoint/openai_api.py`), where each completion is a session that starts from whichever cache shares the longest prefix with it. `examples/ledger_fork.py` records a refund agent with Ledger (`ledger-runtime` 0.2.1 from PyPI): the record wrongly says "delivered" and the agent denies; a live rerun of the model call with nothing changed is identical to the recording, reusing 210 prompt tokens; the fork with the record corrected refunds, reusing 188. Found on the way: Ledger replays a tool's dict result with its keys sorted, so an agent that serializes the dict as-is sends a different prompt on replay than live. The demo fixes its field order; worth fixing in Ledger.
+- [x] **Exit test:** 20 branches from one 32,000-token session store the shared prefix once
+  - 2026-12-27: passes (`tests/test_fork.py`, `FORKPOINT_LONG=32000`, Mac GPU in bfloat16): 21 sessions hold 2,020 blocks, against 2,000 for the prefix alone and 42,000 for copies. Every branch's full blocks are the parent's own, the branches ran 240 tokens in all (their own 12 each) and none of the 32,000 shared ones, and two branches checked against fresh 32,000-token runs match by tokens and bit-identical logits. 13.7 minutes, most of it the three full prefills. The default run uses 2,000 tokens.
 
 ### Week 4: durability
 
@@ -102,6 +111,10 @@ The project is showable from the end of week 3.
 **Cache blocks go in plain append-only files, not Talus.** A 16-token block is about 2.25 MiB, and an LSM tree would keep rewriting it during compaction. Talus can hold the session index: which session owns which block, and where it sits on disk.
 
 **Forks must never see discarded text.** A [2026 paper](https://arxiv.org/pdf/2608.15939) found that when a session keeps its old cache after a rollback, the model still acts on the deleted branch. This happened in 25 of 45 test cases, even through LangGraph's own time-travel feature. vLLM and SGLang avoid it by matching the cache to the request text. This design keeps session handles, so it needs an explicit test for the bug.
+
+**Batch invariance by fixed shapes.** A kernel whose shape depends on the batch can round differently for the same row: on the Mac, a matrix multiply's row changes between 1 and 2 rows on the CPU, and from 16 rows in bfloat16 on the GPU. The runner pads token-wise work to fixed tiles and runs attention per query over fixed key tiles, so chunked prefill, batching and recompute after preemption can't change a token. The cost is padding: a lone decoding session still runs a 32-row tile.
+
+Attention is the exception, because per-query tiles made a 32,000-token prefill take hours. It runs in float32, where on both the CPU and the Mac's GPU a row's result doesn't depend on the number of rows (from 2) or batches, so each session's queries share every key tile and sessions are stacked in the batch dimension. Two things still varied on the GPU and were replaced: a multiply by a transposed view (the key tile is now made contiguous first) and `torch.sum` over large tensors (now a fixed-order pairwise sum). The bit-exact tests on both devices are what show it holds; CUDA needs the same checks in weeks 5–6.
 
 **Python first.** Write the scheduler and cache manager in Python and PyTorch. Move a part to C++ only if profiling shows it is the bottleneck.
 

@@ -4,7 +4,42 @@ An LLM inference server where every generation is a saved session. Go back to an
 
 It's built for debugging agents: take a failed run, fork it at the step that went wrong, change a tool result and compare the two outcomes.
 
-> **Status: pre-alpha.** Nothing is built yet. The first step is a go/no-go test of stock vLLM: see [plan.md](plan.md) and [weekend/](weekend/README.md).
+> **Status: pre-alpha.** The engine, the session API and forking work on Qwen3-0.6B, on a CPU or a Mac's GPU. Durability (week 4) and CUDA kernels come next: see [plan.md](plan.md). The go/no-go test of stock vLLM that started it is in [weekend/](weekend/README.md).
+
+## Quickstart
+
+```sh
+uv run python -m forkpoint.server --device mps --dtype bfloat16   # or the defaults: CPU, float32
+```
+
+```sh
+curl -s localhost:8000/sessions --json '{"prompt": "The three primary colors are", "seed": 1, "temperature": 0.8}'
+curl -sN localhost:8000/sessions/SESSION/generate --json '{"max_new_tokens": 20}'
+curl -s localhost:8000/sessions/SESSION/fork --json '{"at": 9}'          # a branch sharing the first 9 tokens
+```
+
+Any OpenAI client works too, at `http://localhost:8000/v1`.
+
+## Debugging an agent run with Ledger
+
+[Ledger](https://github.com/amansriven/Ledger) records LangGraph agent runs and forks them. Pointed at forkpoint, a fork's model calls reuse the recorded run's cache, and they are exact, so a fork that changes one tool result differs from the original only because of that change.
+
+```sh
+uv run --group ledger python examples/ledger_fork.py
+```
+
+```
+Recorded run ... (fails: the parcel was really lost)
+  carrier status : delivered
+  model said     : DENY: The parcel arrived and there is no refund.
+
+Live rerun of the model call, nothing changed: identical to the recording (prompt tokens reused: 210)
+
+Fork with one tool result changed
+  carrier status : lost
+  model said     : REFUND: The order A-1042 was lost due to a scan missing during the depot process. ...
+  action         : refunded   (prompt tokens reused from cache: 188)
+```
 
 ## What it guarantees
 
@@ -13,15 +48,19 @@ It's built for debugging agents: take a failed run, fork it at the step that wen
 - **Durability.** Every token is on disk before the client sees it. Killing the server loses no tokens it has already sent.
 - **No leaks from discarded branches.** A fork never sees text from a branch that was rewound.
 
-## API (planned)
+## API
 
 | Call | What it does |
 |---|---|
 | `POST /sessions` | Start a session with a prompt, seed and sampling settings |
-| `POST /sessions/{id}/generate` | Continue it and stream tokens |
-| `POST /sessions/{id}/fork` | Branch at a token, with optional replacement text |
-| `POST /sessions/{id}/replay` | Regenerate from a token and report the first mismatch |
-| `GET /sessions/{id}/tree` | List its branches and where each one split |
+| `POST /sessions/{id}/generate` | Continue it, streaming tokens as server-sent events |
+| `POST /sessions/{id}/fork` | Branch at a token, sharing the cache before it; optionally new sampling settings |
+| `POST /sessions/{id}/append` | Add text to the log without generating, such as a changed tool result |
+| `GET /sessions/{id}` | Its token log, text, and how much of it is cached |
+| `DELETE /sessions/{id}` | Forget it and free its cache |
+| `POST /v1/chat/completions` | OpenAI-compatible; reuses the cache of the session sharing the longest prefix |
+| `POST /sessions/{id}/replay` | Planned: regenerate from a token and report the first mismatch |
+| `GET /sessions/{id}/tree` | Planned: list its branches and where each one split |
 
 ## Out of scope
 

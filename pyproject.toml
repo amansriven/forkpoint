@@ -1,0 +1,36 @@
+[project]
+name = "forkpoint"
+version = "0.0.1"
+description = "LLM inference server with saved, forkable, crash-durable, exactly replayable sessions"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.9",
+    "safetensors>=0.6",
+    "huggingface-hub>=1.0",
+    "tokenizers>=0.22",
+    "fastapi>=0.120",
+    "uvicorn>=0.38",
+    "jinja2>=3.1",
+]
+
+[dependency-groups]
+# The reference implementation the engine is checked against, and the test runner.
+dev = [
+    "transformers>=4.57",
+    "pytest>=8",
+    "httpx>=0.28",
+]
+# The Ledger demo (examples/ledger_fork.py): Ledger, LangGraph and the OpenAI client.
+ledger = [
+    "ledger-runtime>=0.2.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["forkpoint"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
