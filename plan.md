@@ -85,10 +85,14 @@ The project is showable from the end of week 3.
 
 ### Week 4: durability
 
-- [ ] Log every token to disk before sending it to the client
-- [ ] Write cache blocks to SSD in the background, with checksums
-- [ ] On restart, load saved blocks and recompute any that are missing
-- [ ] **Exit test:** 1,000 random `SIGKILL`s, zero acknowledged tokens lost
+- [x] Log every token to disk before sending it to the client
+  - 2026-12-28: `forkpoint/tokenlog.py`, on with `--data-dir`. One append-only file; the engine thread commits each step's tokens for all sessions as one checksummed frame with one sync, and every reply waits until the commit returns. Creates, forks, appends and deletes go through it too. A torn last frame is dropped whole; damage before a valid frame is refused, because cutting there would lose acknowledged tokens; a failed sync stops all acknowledgements until a restart. `tests/test_tokenlog.py` cuts and damages the log at every byte and interrupts recovery at every step. On this Mac (M6) `F_FULLFSYNC` takes 4.0 ms at the median and 6.9 ms at p99, and `os.fsync` 0.03 ms, because it stops at the drive's cache. `--sync full` is the default. Throughput without and with durability, on the GPU: 93.6 and 91.9 tokens/s at 32 sessions (-2%), 29.7 and 26.5 for one session (-11%). On the CPU the difference at 32 sessions is within noise. Replaying a log of a million tokens takes 0.14 s.
+- [x] Write cache blocks to SSD in the background, with checksums
+  - 2026-12-28: `forkpoint/blockstore.py`. One file per full block, named by a hash chain over its tokens that starts from the model, revision and dtype, and also the device, kernel sizes, torch and OS versions, since those change the bits too. The engine copies up to 8 blocks a step (0.3% of step time) and a writer thread does the rest; with the disk hung, steps go on, output is unchanged and memory stays bounded. Writes are paced at 400 MB/s: flat out, they raised the log's p99 sync from 5 to 35 ms. A block's bytes are the same from decode, one-pass prefill, 7-token chunks and a shared batch, on the CPU in float32 and the Mac's GPU in bfloat16 (`tests/test_blockstore.py`).
+- [x] On restart, load saved blocks and recompute any that are missing
+  - 2026-12-28: a request takes the blocks that exist, from the pool if another session holds them, else from disk, at most one step's worth at a time; from the first one that is missing or fails its checksum it computes as before. Tokens and logits are bit-identical to a fresh engine's, with blocks flipped, cut short, emptied, removed or swapped, and in a pool small enough to preempt. Branches restarted together load their shared prefix once. First token of an 8,000-token session on the GPU: 0.28 s cached, 0.47 s after a restart (0.92 GB loaded), 13.4 s recomputed. The server is ready in 1.0 s.
+- [x] **Exit test:** 1,000 random `SIGKILL`s, zero acknowledged tokens lost
+  - 2026-12-28: passes (`tests/test_durability.py`, `FORKPOINT_KILLS=1000`, 5 servers, Mac GPU in bfloat16, 12.2 minutes): 886 sessions received 39,052 tokens and lost none, and every token and logit digest matched a run that was never killed. 473 kills were at chosen points or during them (192 in a sync, 123 half way through a log write, 95 half way through a block file, 55 just after sending, 8 while cutting a torn log), the rest at random times, 83 of them before the server was ready. A SIGKILL keeps the page cache, so it can't show a missing sync; after 507 of the kills the harness (`tests/crash_harness.py`) also played a power cut, damaging the log past its last completed sync. It damaged 1,135 saved blocks too. Planted bugs are permanent tests: sending before the sync and skipping block checksums both fail the harness. A first run stopped at kill 813 on a false alarm in the harness: it expected a session to persist whose creation had been neither synced nor answered. It now checks that synced bytes never change. The default run is 20 kills on the CPU.
 
 ### Weeks 5–6: exact replay
 
@@ -108,7 +112,7 @@ The project is showable from the end of week 3.
 
 **The token log is the truth, and the cache is disposable.** Tokens are tiny, so each one can be safely on disk before the client sees it. Qwen3-8B's cache takes about 144 KiB per token, or 4.4 GiB for a 32,000-token session. Saving it in the background keeps generation fast, and a lost block can be recomputed from the log.
 
-**Cache blocks go in plain append-only files, not Talus.** A 16-token block is about 2.25 MiB, and an LSM tree would keep rewriting it during compaction. Talus can hold the session index: which session owns which block, and where it sits on disk.
+**Cache blocks go in plain files, not Talus.** A 16-token block is about 2.25 MiB, and an LSM tree would keep rewriting it during compaction. Each block is a file named by its contents' hash chain, so no index is needed: a session's tokens say which files it needs.
 
 **Forks must never see discarded text.** A [2026 paper](https://arxiv.org/pdf/2608.15939) found that when a session keeps its old cache after a rollback, the model still acts on the deleted branch. This happened in 25 of 45 test cases, even through LangGraph's own time-travel feature. vLLM and SGLang avoid it by matching the cache to the request text. This design keeps session handles, so it needs an explicit test for the bug.
 
