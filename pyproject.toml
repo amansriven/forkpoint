@@ -10,6 +10,7 @@ dependencies = [
     "tokenizers>=0.22",
     "fastapi>=0.120",
     "uvicorn>=0.38",
+    "jinja2>=3.1",
 ]
 
 [dependency-groups]
@@ -18,6 +19,10 @@ dev = [
     "transformers>=4.57",
     "pytest>=8",
     "httpx>=0.28",
+]
+# The Ledger demo (examples/ledger_fork.py): Ledger, LangGraph and the OpenAI client.
+ledger = [
+    "ledger-runtime>=0.2.1",
 ]
 
 [build-system]

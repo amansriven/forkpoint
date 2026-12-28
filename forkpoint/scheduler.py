@@ -12,6 +12,15 @@ blocks in the pool:
 2. Then waiting requests, first come first served, while there is budget,
    room in the pool and a free seat (max_seqs).
 
+A request can carry a cache key (the server uses the session id). When it
+finishes, its blocks are parked under that key instead of freed, with the
+tokens they hold, and the next request with the same key starts from them and
+runs only the tokens past the longest shared prefix. fork_cache() gives a new
+key a table that shares a prefix of another key's blocks, so branches of one
+session store their common context once. Parked caches are disposable: when
+the pool is short, the least recently used are freed before any running
+request is preempted, and a request whose cache is gone recomputes it.
+
 The runner computes each request's numbers independently of the batch (see
 forkpoint/runner.py), so none of this changes any output: chunked prefill,
 other requests joining or leaving, and recompute after preemption all give the
@@ -23,7 +32,8 @@ output is reproducible too.
 from __future__ import annotations
 
 import hashlib
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 
 import torch
@@ -54,6 +64,9 @@ class Request:
     finish_reason: str | None = None
     preemptions: int = 0
     digests: list[str] = field(default_factory=list)  # one per sampled token, if recorded
+    cache_key: Hashable | None = None
+    reused: int = 0           # tokens whose keys/values came from a parked cache
+    ran: int = 0              # tokens this request put through the model
 
     @property
     def tokens(self) -> list[int]:
@@ -62,6 +75,22 @@ class Request:
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
+
+
+@dataclass
+class Cached:
+    """A parked cache: a table and the tokens its blocks hold."""
+    table: BlockTable
+    tokens: list[int]
+
+
+def common_prefix(a: list[int], b: list[int]) -> int:
+    n = 0
+    for x, y in zip(a, b, strict=False):
+        if x != y:
+            break
+        n += 1
+    return n
 
 
 def _mix(seed: int, position: int) -> int:
@@ -101,16 +130,127 @@ class Engine:
         self.record_digests = record_digests
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []  # admission order, oldest first
+        self.cache: OrderedDict[Hashable, Cached] = OrderedDict()  # least recently used first
         self._next_id = 0
         self.steps = 0
+        self.tokens_run = 0   # tokens put through the model, over all requests
+        self.evictions = 0    # parked caches freed to make room
 
-    def add(self, prompt: list[int], params: SamplingParams = SamplingParams()) -> Request:
+    def add(self, prompt: list[int], params: SamplingParams = SamplingParams(),
+            cache_key: Hashable | None = None) -> Request:
+        """Queue a request. With a cache_key, start from the cache parked under
+        it (keeping the part that matches the prompt) and park the request's
+        own cache under it when it finishes."""
         if not prompt:
             raise ValueError("empty prompt")
-        req = Request(self._next_id, list(prompt), params)
+        if cache_key is not None and self._request_with_key(cache_key) is not None:
+            raise ValueError(f"a request with cache key {cache_key!r} is already queued")
+        req = Request(self._next_id, list(prompt), params, cache_key=cache_key)
         self._next_id += 1
+        c = self.cache.pop(cache_key, None) if cache_key is not None else None
+        if c is not None:
+            # The last prompt token always runs: its logits pick the next token.
+            n = min(common_prefix(c.tokens, req.prompt), len(req.prompt) - 1)
+            c.table.truncate(n)
+            req.table, req.computed, req.reused = c.table, n, n
         self.waiting.append(req)
         return req
+
+    def _request_with_key(self, key: Hashable) -> Request | None:
+        for r in (*self.running, *self.waiting):
+            if r.cache_key == key:
+                return r
+        return None
+
+    def cached_tokens(self, key: Hashable) -> list[int]:
+        """The tokens whose keys/values are held under key, parked or in use."""
+        if key in self.cache:
+            return self.cache[key].tokens
+        r = self._request_with_key(key)
+        if r is None or r.table is None:
+            return []
+        return r.tokens[: r.computed]
+
+    def fork_cache(self, src: Hashable, dst: Hashable, num_tokens: int | None = None) -> int:
+        """Park, under dst, a table sharing the first num_tokens (default all)
+        of src's cached tokens. No keys or values are copied; a partly filled
+        last block is copied only when a branch first writes to it. Returns the
+        number of tokens shared (fewer if src's cache holds fewer)."""
+        if dst == src or self._request_with_key(dst) is not None:
+            raise ValueError(f"cache key {dst!r} is in use")
+        if src in self.cache:
+            table, tokens = self.cache[src].table, self.cache[src].tokens
+            self.cache.move_to_end(src)
+        else:
+            r = self._request_with_key(src)
+            table, tokens = (r.table, r.tokens[: r.computed]) if r and r.table else (None, [])
+        n = len(tokens) if num_tokens is None else min(num_tokens, len(tokens))
+        self.drop_cache(dst)
+        child = table.fork(n) if table is not None else self.pool.new_table()
+        self.cache[dst] = Cached(child, list(tokens[: child.num_tokens]))
+        return child.num_tokens
+
+    def longest_prefix(self, tokens: list[int]) -> tuple[Hashable | None, int]:
+        """The cache key, parked or in use, whose cached tokens share the longest
+        prefix with tokens, and that prefix's length."""
+        best, n = None, 0
+        for key, c in self.cache.items():
+            m = common_prefix(c.tokens, tokens)
+            if m > n:
+                best, n = key, m
+        for r in (*self.running, *self.waiting):
+            if r.cache_key is not None and r.table is not None:
+                m = common_prefix(r.tokens[: r.computed], tokens)
+                if m > n:
+                    best, n = r.cache_key, m
+        return best, n
+
+    def cancel(self, key: Hashable) -> Request | None:
+        """Stop the queued or running request with this cache key, keeping
+        what it has cached. Returns it, or None if there is none."""
+        r = self._request_with_key(key)
+        if r is None:
+            return None
+        (self.running if r in self.running else self.waiting).remove(r)
+        r.finish_reason = "cancelled"
+        self._retire(r)
+        return r
+
+    def _retire(self, req: Request) -> None:
+        """Park a finished request's cache under its key, or free it."""
+        if req.table is not None:
+            if req.cache_key is not None:
+                self.cache[req.cache_key] = Cached(req.table, req.tokens[: req.computed])
+            else:
+                req.table.free()
+        req.table = None
+
+    def drop_cache(self, key: Hashable) -> None:
+        c = self.cache.pop(key, None)
+        if c is not None:
+            c.table.free()
+
+    def live_tables(self) -> list[BlockTable]:
+        """Every table holding blocks: running, waiting and parked."""
+        reqs = [r.table for r in (*self.running, *self.waiting) if r.table is not None]
+        return reqs + [c.table for c in self.cache.values()]
+
+    def _room(self, need: int, reserved: int, keep: Request) -> bool:
+        """Free parked caches (least recently used first), then the caches of
+        waiting requests, until need blocks are free. True if they are."""
+        def short() -> bool:
+            return need > self.pool.allocator.num_free - reserved
+        while short() and self.cache:
+            _, c = self.cache.popitem(last=False)
+            c.table.free()
+            self.evictions += 1
+        for r in reversed(self.waiting):
+            if not short():
+                break
+            if r is not keep and r.table is not None:
+                r.table.free()
+                r.table, r.computed, r.reused = None, 0, 0
+        return not short()
 
     @property
     def has_work(self) -> bool:
@@ -133,6 +273,7 @@ class Engine:
             req = self.running[i]
             n = min(len(req.tokens) - req.computed, budget)
             need = req.table.blocks_needed(n)
+            self._room(need, reserved, req)
             while need > self.pool.allocator.num_free - reserved:
                 victim = self.running[-1]
                 if victim is req:
@@ -150,10 +291,10 @@ class Engine:
 
         while self.waiting and budget > 0 and len(self.running) < self.max_seqs:
             req = self.waiting[0]
-            n = min(len(req.tokens), budget)
-            table = self.pool.new_table()
+            n = min(len(req.tokens) - req.computed, budget)
+            table = req.table if req.table is not None else self.pool.new_table()
             need = table.blocks_needed(n)
-            if need > self.pool.allocator.num_free - reserved:
+            if not self._room(need, reserved, req):
                 if not self.running and not batch:
                     raise OutOfBlocks(f"request {req.id} doesn't fit in an empty pool")
                 break
@@ -177,6 +318,8 @@ class Engine:
         out = []
         for (req, n), lg in zip(batch, logits, strict=True):
             req.computed += n
+            req.ran += n
+            self.tokens_run += n
             if lg is None:
                 continue
             position = len(req.tokens)
@@ -190,10 +333,23 @@ class Engine:
             elif len(req.output) >= req.params.max_new_tokens:
                 req.finish_reason = "length"
             if req.finished:
-                req.table.free()
-                req.table = None
                 self.running.remove(req)
+                self._retire(req)
         return out
+
+    def abort_all(self) -> list[Request]:
+        """Drop every queued and running request and every parked cache (after
+        a failed step). Returns the requests dropped."""
+        dropped = [*self.running, *self.waiting]
+        for r in dropped:
+            if r.table is not None:
+                r.table.free()
+                r.table = None
+        self.running.clear()
+        self.waiting.clear()
+        for key in list(self.cache):
+            self.drop_cache(key)
+        return dropped
 
     def run(self) -> None:
         while self.has_work:

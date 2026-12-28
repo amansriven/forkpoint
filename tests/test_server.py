@@ -146,3 +146,76 @@ def test_one_generate_at_a_time_per_session(client):
     assert second.status_code == 409 and results["first"] == 200
     # Once the first call is done, the session is free again.
     assert stream(client, sid, max_new_tokens=1, stop_ids=[])[2]["finish_reason"] == "length"
+
+
+def stats(client):
+    return client.get("/stats").json()
+
+
+def test_second_call_runs_only_new_tokens(client):
+    sid = new_session(client, prompt_ids=list(range(1000, 1300)), **SAMPLED)
+    stream(client, sid, max_new_tokens=5, stop_ids=[])
+    assert client.get(f"/sessions/{sid}").json()["num_cached"] == 304
+    before = stats(client)["tokens_run"]
+    stream(client, sid, max_new_tokens=5, stop_ids=[])
+    # The last token of the first call, then 4 of this call's own: none of the 304 cached.
+    assert stats(client)["tokens_run"] - before == 5
+
+
+def test_fork_change_a_tool_result_and_continue(client):
+    """The Ledger flow: fork a run before a tool result, put in a different
+    one, continue. The branch equals a fresh session with the same log, and
+    the original run is untouched."""
+    prompt = "<|im_start|>user\nWhat is the weather in Paris?<|im_end|>\n<|im_start|>assistant\n"
+    a = new_session(client, prompt=prompt, **SAMPLED)
+    twin = new_session(client, prompt=prompt, **SAMPLED)
+    stream(client, a, max_new_tokens=6, stop_ids=[])
+    at = len(client.get(f"/sessions/{a}").json()["tokens"]) - 2  # mid-block, before the end
+
+    r = client.post(f"/sessions/{a}/fork", json={"at": at})
+    assert r.status_code == 200, r.text
+    b, cached = r.json()["id"], r.json()["num_cached"]
+    assert r.json()["num_tokens"] == at and cached == at
+    tool = "<tool_response>\nParis: 31°C and sunny\n</tool_response>\n"
+    assert client.post(f"/sessions/{b}/append", json={"text": tool}).status_code == 200
+    log = client.get(f"/sessions/{b}").json()["tokens"]
+
+    before = stats(client)["tokens_run"]
+    branch, _, _ = stream(client, b, max_new_tokens=8, stop_ids=[])
+    tool_len = len(log) - at
+    assert stats(client)["tokens_run"] - before == tool_len + 7  # no shared context recomputed
+
+    ref = new_session(client, prompt_ids=log, **SAMPLED)
+    assert branch == stream(client, ref, max_new_tokens=8, stop_ids=[])[0]
+    # The original continues as if it had never been forked.
+    stream(client, twin, max_new_tokens=6, stop_ids=[])
+    assert stream(client, a, max_new_tokens=6, stop_ids=[])[0] == \
+        stream(client, twin, max_new_tokens=6, stop_ids=[])[0]
+
+
+def test_fork_with_new_settings(client):
+    a = new_session(client, prompt="Name a color:", **SAMPLED)
+    b = client.post(f"/sessions/{a}/fork", json={"seed": 7}).json()["id"]
+    ref = new_session(client, prompt="Name a color:", **{**SAMPLED, "seed": 7})
+    assert stream(client, b, max_new_tokens=6, stop_ids=[])[0] == \
+        stream(client, ref, max_new_tokens=6, stop_ids=[])[0]
+
+
+def test_delete_frees_the_cache(client):
+    sid = new_session(client, prompt_ids=list(range(2000, 2200)))
+    stream(client, sid, max_new_tokens=2, stop_ids=[])
+    used = stats(client)["blocks_used"]
+    assert client.delete(f"/sessions/{sid}").status_code == 200
+    assert stats(client)["blocks_used"] == used - 13  # 201 cached tokens in 16-token blocks
+    assert client.get(f"/sessions/{sid}").status_code == 404
+
+
+def test_fork_and_append_errors(client):
+    sid = new_session(client, prompt="Hello")
+    n = len(client.get(f"/sessions/{sid}").json()["tokens"])
+    assert client.post("/sessions/nope/fork", json={}).status_code == 404
+    assert client.post(f"/sessions/{sid}/fork", json={"at": n + 1}).status_code == 422
+    assert client.post(f"/sessions/{sid}/fork", json={"at": 0}).status_code == 422
+    assert client.post(f"/sessions/{sid}/append", json={}).status_code == 422
+    assert client.post(f"/sessions/{sid}/append", json={"text": "a", "ids": [1]}).status_code == 422
+    assert client.post("/sessions/nope/append", json={"ids": [1]}).status_code == 404

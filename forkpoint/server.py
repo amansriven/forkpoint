@@ -6,16 +6,27 @@
 |---|---|
 | `POST /sessions` | Start a session from a prompt (text or token ids) with a seed and sampling settings |
 | `POST /sessions/{id}/generate` | Continue it, streaming each token as a server-sent event |
-| `GET /sessions/{id}` | Its token log and text |
+| `POST /sessions/{id}/fork` | A new session sharing the first `at` tokens (default all) |
+| `POST /sessions/{id}/append` | Add text or token ids to the log without generating (a tool result, say) |
+| `GET /sessions/{id}` | Its token log, text, and how many tokens are cached |
+| `DELETE /sessions/{id}` | Forget it and free its cache |
+| `GET /stats` | Pool use and how many tokens the model has run |
+| `POST /v1/chat/completions` | OpenAI-compatible; see forkpoint/openai_api.py |
 
 A session is its token log. Sampling draws from the session's seed and each
 token's position, and the engine's output doesn't depend on the batch, so a
 session continued in two calls produces exactly the tokens one longer call
-would. For now each call recomputes the session's cache from the log; keeping
-it between calls comes with forking.
+would, and a fork continues exactly as a fresh session with the same tokens.
 
-The engine runs on one thread of its own. HTTP handlers hand it requests
-through a queue and receive tokens through per-request asyncio queues.
+Between calls the engine keeps each session's cache, so a call runs only the
+tokens added since the last one. A fork shares its parent's cache blocks
+instead of copying them: twenty branches of a long session hold the shared
+context once, and none of them recompute it. Caches are disposable; when the
+pool is short the idle ones are freed and rebuilt from the log on next use.
+
+The engine runs on one thread of its own, and only that thread touches the
+engine or appends to a session's log. HTTP handlers hand it jobs through a
+queue and receive tokens through per-request asyncio queues.
 """
 
 from __future__ import annotations
@@ -34,7 +45,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
-from forkpoint.scheduler import Engine, SamplingParams
+from forkpoint.scheduler import Engine, SamplingParams, common_prefix
 
 
 class CreateSession(BaseModel):
@@ -55,6 +66,26 @@ class CreateSession(BaseModel):
 class Generate(BaseModel):
     max_new_tokens: int = Field(64, ge=1, le=8192)
     stop_ids: list[int] | None = None  # default: the model's end-of-turn tokens
+
+
+class Fork(BaseModel):
+    at: int | None = Field(None, ge=1)  # keep the first `at` tokens; default all
+    # Optional new sampling settings for the branch; default the parent's.
+    seed: int | None = None
+    temperature: float | None = Field(None, ge=0.0)
+    top_k: int | None = Field(None, ge=0)
+    top_p: float | None = Field(None, gt=0.0, le=1.0)
+
+
+class Append(BaseModel):
+    text: str | None = None
+    ids: list[int] | None = None
+
+    @model_validator(mode="after")
+    def one_input(self):
+        if (self.text is None) == (self.ids is None):
+            raise ValueError("give exactly one of text and ids")
+        return self
 
 
 @dataclass
@@ -85,14 +116,60 @@ class EngineThread:
         self.inbox.put(None)
         self.thread.join(timeout=30)
 
-    def submit(self, session: Session, params: SamplingParams) -> asyncio.Queue:
+    def call(self, fn) -> asyncio.Future:
+        """Run fn() on the engine thread between steps; the future gets its result."""
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        def job() -> None:
+            try:
+                result = fn()
+            except Exception as exc:
+                loop.call_soon_threadsafe(_settle, fut, None, exc)
+            else:
+                loop.call_soon_threadsafe(_settle, fut, result, None)
+
+        self.inbox.put(job)
+        return fut
+
+    def submit(self, session: Session, params: SamplingParams, reuse: bool = False) -> asyncio.Queue:
         """Continue a session. This thread appends each token to the session's
-        log before sending it, so a client that goes away loses nothing; the
-        queue gets ("token", id) items, then ("done", reason) or an exception."""
+        log before sending it, so a client that goes away loses nothing. The
+        queue gets ("start", tokens reused from cache), ("token", id) items,
+        then ("done", reason), or an exception.
+
+        With reuse, a session with no cache of its own starts from whichever
+        cache shares the longest prefix with its log."""
         loop = asyncio.get_running_loop()
         out: asyncio.Queue = asyncio.Queue()
-        self.inbox.put((session, list(session.tokens), params, loop, out))
+
+        def job() -> None:
+            e = self.engine
+            try:
+                tokens = list(session.tokens)
+                if reuse and not e.cached_tokens(session.id):
+                    src, n = e.longest_prefix(tokens)
+                    if src is not None:
+                        e.fork_cache(src, session.id, n)
+                req = e.add(tokens, params, cache_key=session.id)
+            except Exception as exc:  # report it to the caller, keep serving
+                session.busy = False
+                loop.call_soon_threadsafe(out.put_nowait, exc)
+            else:
+                self._listeners[req.id] = (loop, out, session)
+                loop.call_soon_threadsafe(out.put_nowait, ("start", req.reused))
+
+        self.inbox.put(job)
         return out
+
+    def cancel(self, session: Session) -> None:
+        """Stop the session's generation, if any; its listener gets ("done", "cancelled")."""
+        def job() -> None:
+            r = self.engine.cancel(session.id)
+            if r is not None and r.id in self._listeners:
+                self._send(r.id, ("done", "cancelled"))
+
+        self.inbox.put(job)
 
     def _send(self, rid: int, item) -> None:
         loop, out, s = self._listeners[rid]
@@ -112,13 +189,7 @@ class EngineThread:
             except queue.Empty:
                 item = False
             while item:
-                session, prompt, params, loop, out = item
-                try:
-                    req = e.add(prompt, params)
-                    self._listeners[req.id] = (loop, out, session)
-                except Exception as exc:  # report it to the caller, keep serving
-                    session.busy = False
-                    loop.call_soon_threadsafe(out.put_nowait, exc)
+                item()
                 try:
                     item = self.inbox.get_nowait()
                 except queue.Empty:
@@ -132,11 +203,7 @@ class EngineThread:
             except Exception as exc:  # fail every live request rather than hang them
                 for rid in list(self._listeners):
                     self._send(rid, exc)
-                e.waiting.clear()
-                for r in list(e.running):
-                    if r.table is not None:
-                        r.table.free()
-                e.running.clear()
+                e.abort_all()
                 continue
             for r in got:
                 self._send(r.id, ("token", r.output[-1]))
@@ -144,7 +211,19 @@ class EngineThread:
                     self._send(r.id, ("done", r.finish_reason))
 
 
-def make_app(engine: Engine, tokenizer, stop_ids: set[int]) -> FastAPI:
+def _settle(fut: asyncio.Future, result, exc) -> None:
+    if fut.done():
+        return
+    if exc is None:
+        fut.set_result(result)
+    else:
+        fut.set_exception(exc)
+
+
+def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str | None = None,
+             model_name: str = "forkpoint") -> FastAPI:
+    from forkpoint import openai_api
+
     worker = EngineThread(engine)
     sessions: dict[str, Session] = {}
 
@@ -176,10 +255,72 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int]) -> FastAPI:
         return {"id": s.id, "num_tokens": len(s.tokens)}
 
     @app.get("/sessions/{sid}")
-    def show(sid: str):
+    async def show(sid: str):
         s = get(sid)
-        return {"id": s.id, "tokens": s.tokens, "prompt_len": s.prompt_len,
-                "text": text_of(s.tokens), "generated_text": text_of(s.tokens[s.prompt_len:])}
+        tokens, cached = await worker.call(
+            lambda: (list(s.tokens), common_prefix(engine.cached_tokens(s.id), s.tokens)))
+        return {"id": s.id, "tokens": tokens, "prompt_len": s.prompt_len, "busy": s.busy,
+                "num_cached": cached, "text": text_of(tokens),
+                "generated_text": text_of(tokens[s.prompt_len:])}
+
+    @app.post("/sessions/{sid}/fork")
+    async def fork(sid: str, body: Fork):
+        src = get(sid)
+        overrides = body.model_dump(exclude={"at"}, exclude_none=True)
+
+        def do():
+            at = len(src.tokens) if body.at is None else body.at
+            if at > len(src.tokens):
+                raise HTTPException(422, f"at={at} is past the session's {len(src.tokens)} tokens")
+            child = Session(uuid.uuid4().hex[:12], src.tokens[:at], min(src.prompt_len, at),
+                            src.settings.model_copy(update=overrides))
+            shared = engine.fork_cache(src.id, child.id, at)
+            sessions[child.id] = child
+            return child, shared
+
+        child, shared = await worker.call(do)
+        return {"id": child.id, "parent": src.id, "num_tokens": len(child.tokens),
+                "num_cached": shared}
+
+    @app.post("/sessions/{sid}/append")
+    async def append(sid: str, body: Append):
+        s = get(sid)
+        ids = body.ids if body.ids is not None else \
+            tokenizer.encode(body.text, add_special_tokens=False).ids
+        with s.lock:
+            if s.busy:
+                raise HTTPException(409, "this session is generating")
+            s.busy = True
+        try:
+            await worker.call(lambda: s.tokens.extend(ids))
+        finally:
+            s.busy = False
+        return {"id": s.id, "num_tokens": len(s.tokens), "appended": len(ids)}
+
+    @app.delete("/sessions/{sid}")
+    async def delete(sid: str):
+        s = get(sid)
+        with s.lock:
+            if s.busy:
+                raise HTTPException(409, "this session is generating")
+            s.busy = True  # stays set: the session is going away
+
+        def do():
+            engine.drop_cache(s.id)
+            sessions.pop(s.id, None)
+
+        await worker.call(do)
+        return {"id": s.id, "deleted": True}
+
+    @app.get("/stats")
+    async def stats():
+        def do():
+            a = engine.pool.allocator
+            return {"blocks_total": a.num_blocks, "blocks_used": a.num_blocks - a.num_free,
+                    "block_size": engine.pool.block_size, "parked_caches": len(engine.cache),
+                    "tokens_run": engine.tokens_run, "evictions": engine.evictions,
+                    "sessions": len(sessions)}
+        return await worker.call(do)
 
     @app.post("/sessions/{sid}/generate")
     async def generate(sid: str, body: Generate):
@@ -195,6 +336,16 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int]) -> FastAPI:
         out = worker.submit(s, params)
 
         async def events():
+            finished = False
+            try:
+                async for chunk in stream():
+                    yield chunk
+                finished = True
+            finally:
+                if not finished:  # the client went away: stop generating
+                    worker.cancel(s)
+
+        async def stream():
             new: list[int] = []
             sent_text = ""
             while True:
@@ -203,6 +354,8 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int]) -> FastAPI:
                     yield f"event: error\ndata: {json.dumps({'error': str(item)})}\n\n"
                     return
                 kind, value = item
+                if kind == "start":
+                    continue
                 if kind == "token":
                     new.append(value)
                     text = text_of(new)
@@ -219,6 +372,16 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int]) -> FastAPI:
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
+    def new_session(ids: list[int], **settings) -> Session:
+        s = Session(uuid.uuid4().hex[:12], list(ids), len(ids),
+                    CreateSession(prompt_ids=list(ids), **settings))
+        sessions[s.id] = s
+        return s
+
+    openai_api.add_routes(
+        app, worker=worker, engine=engine, sessions=sessions, new_session=new_session,
+        tokenizer=tokenizer, stop_ids=stop_ids, model_name=model_name,
+        template=openai_api.ChatTemplate(chat_template) if chat_template else None)
     return app
 
 
@@ -236,7 +399,9 @@ def load(model_name: str, revision: str | None, device: str, dtype: str, num_blo
         if (path / "generation_config.json").exists() else {}
     eos = gen.get("eos_token_id", [])
     stop_ids = set(eos if isinstance(eos, list) else [eos])
-    return Engine(model, num_blocks=num_blocks), tokenizer, stop_ids
+    tok_cfg = path / "tokenizer_config.json"
+    template = json.loads(tok_cfg.read_text()).get("chat_template") if tok_cfg.exists() else None
+    return Engine(model, num_blocks=num_blocks), tokenizer, stop_ids, template
 
 
 def main() -> None:
@@ -251,8 +416,10 @@ def main() -> None:
     args = ap.parse_args()
     import uvicorn
 
-    engine, tokenizer, stop_ids = load(args.model, args.revision, args.device, args.dtype, args.num_blocks)
-    uvicorn.run(make_app(engine, tokenizer, stop_ids), host=args.host, port=args.port)
+    engine, tokenizer, stop_ids, template = load(
+        args.model, args.revision, args.device, args.dtype, args.num_blocks)
+    uvicorn.run(make_app(engine, tokenizer, stop_ids, template, model_name=args.model),
+                host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

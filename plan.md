@@ -74,10 +74,14 @@ The project is showable from the end of week 3.
 
 ### Week 3: forking (first showable version)
 
-- [ ] Fork by copying the block table and raising reference counts
-- [ ] Copy a partly filled block only when a branch first writes to it
-- [ ] Connect Ledger: fork a failed run, change one tool result, compare outcomes
-- [ ] **Exit test:** 20 branches from one 32,000-token session store the shared prefix once
+- [x] Fork by copying the block table and raising reference counts
+  - 2026-12-27: a session's cache now outlives the call that built it: when a request finishes, its blocks are parked under the session's id with the tokens they hold, and the next call runs only the tokens past the longest shared prefix (`Engine.fork_cache`, `forkpoint/scheduler.py`). Parked caches are disposable: when the pool is short, the least recently used are freed before anything is preempted, and a session whose cache is gone recomputes it from its log. API: `POST /sessions/{id}/fork`, `/append`, `DELETE /sessions/{id}`, `GET /stats`. Every fork test compares against a fresh engine given the same tokens, by tokens and bit-identical logits (`tests/test_fork.py`, `tests/test_server.py`).
+- [x] Copy a partly filled block only when a branch first writes to it
+  - 2026-12-27: forking copies no keys or values; a branch copies a shared, partly filled last block on its first write. Twelve branches cut at block boundaries, mid-block, inside the prompt and at the end, running alongside a parent that keeps writing into the blocks it shares, all match fresh runs, in either order. Disabling the copy makes a later branch read a block its sibling overwrote, and the test fails.
+- [x] Connect Ledger: fork a failed run, change one tool result, compare outcomes
+  - 2026-12-27: `POST /v1/chat/completions` (OpenAI-compatible, `forkpoint/openai_api.py`), where each completion is a session that starts from whichever cache shares the longest prefix with it. `examples/ledger_fork.py` records a refund agent with Ledger (`ledger-runtime` 0.2.1 from PyPI): the record wrongly says "delivered" and the agent denies; a live rerun of the model call with nothing changed is identical to the recording, reusing 210 prompt tokens; the fork with the record corrected refunds, reusing 188. Found on the way: Ledger replays a tool's dict result with its keys sorted, so an agent that serializes the dict as-is sends a different prompt on replay than live. The demo fixes its field order; worth fixing in Ledger.
+- [x] **Exit test:** 20 branches from one 32,000-token session store the shared prefix once
+  - 2026-12-27: passes (`tests/test_fork.py`, `FORKPOINT_LONG=32000`, Mac GPU in bfloat16): 21 sessions hold 2,020 blocks, against 2,000 for the prefix alone and 42,000 for copies. Every branch's full blocks are the parent's own, the branches ran 240 tokens in all (their own 12 each) and none of the 32,000 shared ones, and two branches checked against fresh 32,000-token runs match by tokens and bit-identical logits. 13.7 minutes, most of it the three full prefills. The default run uses 2,000 tokens.
 
 ### Week 4: durability
 
@@ -109,6 +113,8 @@ The project is showable from the end of week 3.
 **Forks must never see discarded text.** A [2026 paper](https://arxiv.org/pdf/2608.15939) found that when a session keeps its old cache after a rollback, the model still acts on the deleted branch. This happened in 25 of 45 test cases, even through LangGraph's own time-travel feature. vLLM and SGLang avoid it by matching the cache to the request text. This design keeps session handles, so it needs an explicit test for the bug.
 
 **Batch invariance by fixed shapes.** A kernel whose shape depends on the batch can round differently for the same row: on the Mac, a matrix multiply's row changes between 1 and 2 rows on the CPU, and from 16 rows in bfloat16 on the GPU. The runner pads token-wise work to fixed tiles and runs attention per query over fixed key tiles, so chunked prefill, batching and recompute after preemption can't change a token. The cost is padding: a lone decoding session still runs a 32-row tile.
+
+Attention is the exception, because per-query tiles made a 32,000-token prefill take hours. It runs in float32, where on both the CPU and the Mac's GPU a row's result doesn't depend on the number of rows (from 2) or batches, so each session's queries share every key tile and sessions are stacked in the batch dimension. Two things still varied on the GPU and were replaced: a multiply by a transposed view (the key tile is now made contiguous first) and `torch.sum` over large tensors (now a fixed-order pairwise sum). The bit-exact tests on both devices are what show it holds; CUDA needs the same checks in weeks 5–6.
 
 **Python first.** Write the scheduler and cache manager in Python and PyTorch. Move a part to C++ only if profiling shows it is the bottleneck.
 

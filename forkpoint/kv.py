@@ -124,6 +124,20 @@ class BlockTable:
         child.num_tokens = n
         return child
 
+    def truncate(self, num_tokens: int) -> None:
+        """Keep only the first num_tokens tokens, letting go of blocks past them.
+
+        A kept, now partly filled last block is still written only through
+        grow, which copies it first if another table shares it.
+        """
+        if not 0 <= num_tokens <= self.num_tokens:
+            raise ValueError(f"can't truncate to {num_tokens} of {self.num_tokens} tokens")
+        keep = -(-num_tokens // self.block_size)
+        for b in self.blocks[keep:]:
+            self.allocator.decref(b)
+        self.blocks = self.blocks[:keep]
+        self.num_tokens = num_tokens
+
     def free(self) -> None:
         for b in self.blocks:
             self.allocator.decref(b)
