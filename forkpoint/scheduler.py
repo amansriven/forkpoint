@@ -21,6 +21,13 @@ session store their common context once. Parked caches are disposable: when
 the pool is short, the least recently used are freed before any running
 request is preempted, and a request whose cache is gone recomputes it.
 
+With a block store (forkpoint/blockstore.py), each block is named when it
+fills up, and a copy is handed to the store's writer thread, a few per step so
+that no step waits for it. A request that is about to run tokens whose blocks
+already exist takes them instead: from the pool if another session holds the
+same block, else from disk. A block that is missing or damaged ends that, and
+the request computes from there on as usual.
+
 The runner computes each request's numbers independently of the batch (see
 forkpoint/runner.py), so none of this changes any output: chunked prefill,
 other requests joining or leaving, and recompute after preemption all give the
@@ -38,6 +45,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from forkpoint.blockstore import BlockStore, next_name
 from forkpoint.kv import BlockTable, KVPool, OutOfBlocks
 from forkpoint.model import Qwen3
 from forkpoint.runner import Runner, Work
@@ -67,6 +75,8 @@ class Request:
     cache_key: Hashable | None = None
     reused: int = 0           # tokens whose keys/values came from a parked cache
     ran: int = 0              # tokens this request put through the model
+    restored: int = 0         # tokens whose keys/values came from the block store
+    restore: list[bytes] = field(default_factory=list)  # names of the next blocks to take
 
     @property
     def tokens(self) -> list[int]:
@@ -123,17 +133,20 @@ def sample(logits: torch.Tensor, p: SamplingParams, position: int) -> int:
 
 class Engine:
     def __init__(self, model: Qwen3, num_blocks: int, block_size: int = 16, max_seqs: int = 32,
-                 max_batch_tokens: int = 2048, record_digests: bool = False, **runner_kw) -> None:
+                 max_batch_tokens: int = 2048, record_digests: bool = False,
+                 store: BlockStore | None = None, saves_per_step: int = 8, **runner_kw) -> None:
         self.pool = KVPool.for_model(model, num_blocks, block_size)
         self.runner = Runner(model, self.pool, **runner_kw)
         self.max_seqs, self.max_batch_tokens = max_seqs, max_batch_tokens
         self.record_digests = record_digests
+        self.store, self.saves_per_step = store, saves_per_step
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []  # admission order, oldest first
         self.cache: OrderedDict[Hashable, Cached] = OrderedDict()  # least recently used first
         self._next_id = 0
         self.steps = 0
         self.tokens_run = 0   # tokens put through the model, over all requests
+        self.tokens_restored = 0  # tokens whose cache was taken from a saved or shared block
         self.evictions = 0    # parked caches freed to make room
 
     def add(self, prompt: list[int], params: SamplingParams = SamplingParams(),
@@ -252,13 +265,90 @@ class Engine:
                 r.table, r.computed, r.reused = None, 0, 0
         return not short()
 
+    def _name_blocks(self, table: BlockTable, tokens: list[int]) -> None:
+        """Name the blocks that tokens, all of them cached, have filled."""
+        bs, names = self.pool.block_size, self.pool.allocator.names
+        while table.named < len(tokens) // bs:
+            i = table.named
+            prev = names[table.blocks[i - 1]] if i else self.store.root
+            self.pool.allocator.set_name(
+                table.blocks[i], next_name(prev, tokens[i * bs: (i + 1) * bs]))
+            table.named += 1
+
+    def save_blocks(self) -> bool:
+        """Hand the store copies of up to saves_per_step unsaved full blocks,
+        without ever waiting for it. Returns whether there are more."""
+        if self.store is None:
+            return False
+        names, take = self.pool.allocator.names, {}
+        limit = self.saves_per_step if self.store.has_room() else 0
+        tables = self.live_tables()
+        for t in tables:
+            while t.saved < t.named:
+                block = t.blocks[t.saved]
+                if names[block] not in self.store and names[block] not in take:
+                    if len(take) == limit:
+                        break
+                    take[names[block]] = block
+                t.saved += 1
+        if take:
+            for name, data in zip(take, self.pool.read_blocks(list(take.values())), strict=True):
+                self.store.save(name, data)
+        return any(t.saved < t.named for t in tables)
+
+    def _find_blocks(self, req: Request, table: BlockTable) -> None:
+        """List the blocks the request can take instead of computing them: the
+        unbroken run that exists from where its cache ends."""
+        req.restore = []
+        if self.store is None:
+            return
+        a, bs, tokens = self.pool.allocator, self.pool.block_size, req.tokens
+        name = a.names[table.blocks[table.named - 1]] if table.named else self.store.root
+        # The last token always runs: its logits pick the next one.
+        for i in range(table.named, (len(tokens) - 1) // bs):
+            name = next_name(name, tokens[i * bs: (i + 1) * bs])
+            if name not in a.by_name and name not in self.store:
+                break
+            req.restore.append(name)
+
+    def _restore(self, req: Request) -> None:
+        """Take the request's next blocks, at most one step's worth of tokens."""
+        a, bs, table = self.pool.allocator, self.pool.block_size, req.table
+        names = req.restore[: max(1, self.max_batch_tokens // bs)]
+        wanted = [n for n in names if n not in a.by_name]
+        data = dict(zip(wanted, self.store.load(wanted), strict=True))
+        filled: dict[int, bytearray] = {}
+        for name in names:
+            block = a.by_name.get(name)
+            if block is not None:
+                a.incref(block)
+            elif name not in data:
+                break  # the session holding it was evicted just now: read it next step
+            elif data[name] is None or not self._room(1, 0, req):
+                req.restore = []  # compute from here on
+                break
+            else:
+                block = a.allocate()
+                a.set_name(block, name)
+                filled[block] = data[name]
+            if table.num_tokens % bs:  # a partial copy of this very block
+                table.truncate(table.num_tokens // bs * bs)
+            table.append_full(block)
+            req.restore.pop(0)
+        if filled:
+            self.pool.write_blocks(list(filled), list(filled.values()))
+        gained = table.num_tokens - req.computed
+        req.computed = table.num_tokens
+        req.restored += gained
+        self.tokens_restored += gained
+
     @property
     def has_work(self) -> bool:
         return bool(self.waiting or self.running)
 
     def _preempt(self, req: Request) -> None:
         req.table.free()
-        req.table, req.computed = None, 0
+        req.table, req.computed, req.restore = None, 0, []
         req.preemptions += 1
         self.running.remove(req)
         self.waiting.appendleft(req)
@@ -268,9 +358,18 @@ class Engine:
         reserved = 0  # blocks the scheduled requests will take when the runner grows them
         batch: list[tuple[Request, int]] = []
 
+        # Before anything is scheduled: sharing a block can make its holder
+        # need one more, for a copy on write.
+        for req in self.running:
+            if req.restore:
+                self._restore(req)
+
         i = 0
         while i < len(self.running) and budget > 0:
             req = self.running[i]
+            if req.restore:  # more next step; the others go on meanwhile
+                i += 1
+                continue
             n = min(len(req.tokens) - req.computed, budget)
             need = req.table.blocks_needed(n)
             self._room(need, reserved, req)
@@ -293,7 +392,8 @@ class Engine:
             req = self.waiting[0]
             n = min(len(req.tokens) - req.computed, budget)
             table = req.table if req.table is not None else self.pool.new_table()
-            need = table.blocks_needed(n)
+            self._find_blocks(req, table)
+            need = 1 if req.restore else table.blocks_needed(n)
             if not self._room(need, reserved, req):
                 if not self.running and not batch:
                     raise OutOfBlocks(f"request {req.id} doesn't fit in an empty pool")
@@ -301,6 +401,8 @@ class Engine:
             self.waiting.popleft()
             req.table = table
             self.running.append(req)
+            if req.restore:
+                continue  # it takes its blocks from the next step on
             batch.append((req, n))
             reserved += need
             budget -= n
@@ -320,6 +422,8 @@ class Engine:
             req.computed += n
             req.ran += n
             self.tokens_run += n
+            if self.store is not None:
+                self._name_blocks(req.table, req.tokens[: req.computed])
             if lg is None:
                 continue
             position = len(req.tokens)
@@ -335,6 +439,7 @@ class Engine:
             if req.finished:
                 self.running.remove(req)
                 self._retire(req)
+        self.save_blocks()
         return out
 
     def abort_all(self) -> list[Request]:

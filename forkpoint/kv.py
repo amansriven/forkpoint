@@ -7,6 +7,11 @@
 - KVPool holds the keys and values themselves, for every layer.
 - PagedKV joins a table to the pool, and is what the model reads and writes.
 
+With a block store (forkpoint/blockstore.py), full blocks also carry the name
+their contents are saved under. The allocator knows which block holds which
+name, so a session can share a block another one already has in the pool. A
+name is taken off a block before anything writes to it and when it is freed.
+
 A shared block is never written. A session that must write into one (only its
 last, partly filled block can be in that state) first copies it to a block of
 its own: copy on write.
@@ -30,6 +35,8 @@ class BlockAllocator:
         self.refcount = [0] * num_blocks
         # Pop from the end, so blocks are handed out lowest id first.
         self._free = list(range(num_blocks - 1, -1, -1))
+        self.names: list[bytes | None] = [None] * num_blocks
+        self.by_name: dict[bytes, int] = {}
 
     @property
     def num_free(self) -> int:
@@ -52,7 +59,17 @@ class BlockAllocator:
             raise ValueError(f"block {block} is already free")
         self.refcount[block] -= 1
         if self.refcount[block] == 0:
+            self.set_name(block, None)
             self._free.append(block)
+
+    def set_name(self, block: int, name: bytes | None) -> None:
+        """Say what a full block holds, or that it no longer holds it."""
+        old = self.names[block]
+        if old is not None and self.by_name.get(old) == block:
+            del self.by_name[old]
+        self.names[block] = name
+        if name is not None:
+            self.by_name.setdefault(name, block)
 
     def check(self, tables: list[BlockTable]) -> None:
         """Assert the books balance: every reference is held by a live table."""
@@ -65,6 +82,12 @@ class BlockAllocator:
         assert len(free) == len(self._free), "a block is on the free list twice"
         assert free == {b for b, n in enumerate(self.refcount) if n == 0}, \
             "free list doesn't match the blocks with no references"
+        assert all(self.names[b] == name for name, b in self.by_name.items()), \
+            "the name index points at a block without that name"
+        for t in tables:
+            assert t.saved <= t.named <= t.num_tokens // t.block_size
+            assert all(self.names[b] is not None for b in t.blocks[: t.named]), \
+                "a block counted as named has no name"
 
 
 class BlockTable:
@@ -75,6 +98,8 @@ class BlockTable:
         self.block_size = block_size
         self.blocks: list[int] = []
         self.num_tokens = 0
+        self.named = 0  # leading full blocks that carry a name
+        self.saved = 0  # leading full blocks the block store has or is writing
 
     def blocks_needed(self, extra_tokens: int) -> int:
         """New blocks that growing by extra_tokens takes, counting a copy on write."""
@@ -103,6 +128,9 @@ class BlockTable:
             pool.copy_block(old, new)
             self.allocator.decref(old)
             self.blocks[-1] = new
+        elif self.num_tokens % self.block_size:
+            # Truncated from a full block and about to be overwritten in place.
+            self.allocator.set_name(self.blocks[-1], None)
         while len(self.blocks) * self.block_size < self.num_tokens + extra_tokens:
             self.blocks.append(self.allocator.allocate())
         self.num_tokens += extra_tokens
@@ -122,7 +150,17 @@ class BlockTable:
         for b in child.blocks:
             self.allocator.incref(b)
         child.num_tokens = n
+        child.named = min(self.named, n // self.block_size)
+        child.saved = min(self.saved, n // self.block_size)
         return child
+
+    def append_full(self, block: int) -> None:
+        """Add a named, full block, handing over the caller's reference to it."""
+        if self.num_tokens % self.block_size or self.named != len(self.blocks):
+            raise ValueError("a full block can only follow full, named blocks")
+        self.blocks.append(block)
+        self.num_tokens += self.block_size
+        self.named += 1
 
     def truncate(self, num_tokens: int) -> None:
         """Keep only the first num_tokens tokens, letting go of blocks past them.
@@ -137,11 +175,13 @@ class BlockTable:
             self.allocator.decref(b)
         self.blocks = self.blocks[:keep]
         self.num_tokens = num_tokens
+        self.named = min(self.named, num_tokens // self.block_size)
+        self.saved = min(self.saved, num_tokens // self.block_size)
 
     def free(self) -> None:
         for b in self.blocks:
             self.allocator.decref(b)
-        self.blocks, self.num_tokens = [], 0
+        self.blocks, self.num_tokens, self.named, self.saved = [], 0, 0, 0
 
 
 class KVPool:
@@ -177,6 +217,29 @@ class KVPool:
         for layer in range(len(self.k)):
             self.k[layer][:, d] = self.k[layer][:, s]
             self.v[layer][:, d] = self.v[layer][:, s]
+
+    def _slots(self, blocks: list[int]) -> torch.Tensor:
+        bs = self.block_size
+        return (torch.tensor(blocks)[:, None] * bs + torch.arange(bs)).reshape(-1).to(self.k[0].device)
+
+    def read_blocks(self, blocks: list[int]) -> list[memoryview]:
+        """A copy of each block's keys and values, every layer, as bytes."""
+        slots = self._slots(blocks)
+        x = torch.stack([t[:, slots] for kv in zip(self.k, self.v, strict=True) for t in kv]).cpu()
+        # [layers * 2, heads, blocks, block_size, dim] -> one contiguous row per block
+        x = x.unflatten(2, (len(blocks), self.block_size)).movedim(2, 0).contiguous()
+        return [memoryview(b.reshape(-1).view(torch.uint8).numpy()) for b in x]
+
+    def write_blocks(self, blocks: list[int], data: list) -> None:
+        """Fill blocks with bytes from read_blocks."""
+        dtype, (heads, _, dim) = self.k[0].dtype, self.k[0].shape
+        x = torch.stack([torch.frombuffer(d, dtype=dtype) for d in data])
+        x = x.view(len(blocks), 2 * len(self.k), heads, self.block_size, dim).to(self.k[0].device)
+        x = x.movedim(0, 2).flatten(2, 3)  # [layers * 2, heads, blocks * block_size, dim]
+        slots = self._slots(blocks)
+        for layer in range(len(self.k)):
+            self.k[layer][:, slots] = x[2 * layer]
+            self.v[layer][:, slots] = x[2 * layer + 1]
 
 
 class PagedKV:

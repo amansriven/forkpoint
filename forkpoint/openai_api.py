@@ -114,7 +114,7 @@ def split_reply(text: str, want_tools: bool) -> tuple[str | None, str, list[dict
     return reasoning, text, calls
 
 
-def add_routes(app: FastAPI, *, worker, engine, sessions: dict, new_session, tokenizer,
+def add_routes(app: FastAPI, *, worker, new_session, tokenizer,
                stop_ids: set[int], template: ChatTemplate | None, model_name: str) -> None:
 
     def decode(ids: list[int]) -> str:
@@ -137,13 +137,13 @@ def add_routes(app: FastAPI, *, worker, engine, sessions: dict, new_session, tok
         created, cid = int(time.time()), "chatcmpl-" + uuid.uuid4().hex[:24]
 
         def start(i: int):
-            s = new_session(ids, seed=body.seed + i, temperature=body.temperature,
-                            top_k=body.top_k, top_p=body.top_p)
+            s, durable = new_session(ids, seed=body.seed + i, temperature=body.temperature,
+                                     top_k=body.top_k, top_p=body.top_p)
             s.busy = True
             params = SamplingParams(max_new_tokens=max_new, temperature=body.temperature,
                                     top_k=body.top_k, top_p=body.top_p, seed=body.seed + i,
                                     stop_ids=frozenset(stop_ids))
-            return s, worker.submit(s, params, reuse=True)
+            return s, durable, worker.submit(s, params, reuse=True)
 
         async def collect(s, out, on_text=None):
             """Read a request's tokens; returns (tokens, finish_reason, cached, text)."""
@@ -152,7 +152,7 @@ def add_routes(app: FastAPI, *, worker, engine, sessions: dict, new_session, tok
                 item = await out.get()
                 if isinstance(item, Exception):
                     raise HTTPException(500, str(item))
-                kind, value = item
+                kind, value = item[:2]
                 if kind == "start":
                     cached = value
                     continue
@@ -179,7 +179,8 @@ def add_routes(app: FastAPI, *, worker, engine, sessions: dict, new_session, tok
         if not body.stream:
             started = [start(i) for i in range(body.n)]
             choices, completion, cached_total = [], 0, 0
-            for i, (s, out) in enumerate(started):
+            for i, (s, durable, out) in enumerate(started):
+                await durable
                 tokens, reason, cached, text = await collect(s, out)
                 reasoning, content, calls = split_reply(text, bool(body.tools))
                 msg: dict[str, Any] = {"role": "assistant", "content": content or (None if calls else "")}
@@ -198,10 +199,11 @@ def add_routes(app: FastAPI, *, worker, engine, sessions: dict, new_session, tok
                 "usage": {"prompt_tokens": len(ids) * body.n, "completion_tokens": completion,
                           "total_tokens": len(ids) * body.n + completion,
                           "prompt_tokens_details": {"cached_tokens": cached_total}},
-                "forkpoint": {"sessions": [s.id for s, _ in started]},
+                "forkpoint": {"sessions": [s.id for s, _, _ in started]},
             }
 
-        s, out = start(0)
+        s, durable, out = start(0)
+        await durable  # the first chunk names the session
 
         async def events():
             import asyncio

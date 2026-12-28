@@ -4,12 +4,12 @@ An LLM inference server where every generation is a saved session. Go back to an
 
 It's built for debugging agents: take a failed run, fork it at the step that went wrong, change a tool result and compare the two outcomes.
 
-> **Status: pre-alpha.** The engine, the session API and forking work on Qwen3-0.6B, on a CPU or a Mac's GPU. Durability (week 4) and CUDA kernels come next: see [plan.md](plan.md). The go/no-go test of stock vLLM that started it is in [weekend/](weekend/README.md).
+> **Status: pre-alpha.** The engine, the session API, forking and crash durability work on Qwen3-0.6B, on a CPU or a Mac's GPU. Exact replay at scale and CUDA kernels come next: see [plan.md](plan.md). The go/no-go test of stock vLLM that started it is in [weekend/](weekend/README.md).
 
 ## Quickstart
 
 ```sh
-uv run python -m forkpoint.server --device mps --dtype bfloat16   # or the defaults: CPU, float32
+uv run python -m forkpoint.server --device mps --dtype bfloat16 --data-dir data   # default: CPU, float32
 ```
 
 ```sh
@@ -19,6 +19,8 @@ curl -s localhost:8000/sessions/SESSION/fork --json '{"at": 9}'          # a bra
 ```
 
 Any OpenAI client works too, at `http://localhost:8000/v1`.
+
+With `--data-dir`, stop the server however you like, start it again on the same directory, and every session is there to continue. Without it, sessions live in memory only.
 
 ## Debugging an agent run with Ledger
 
@@ -45,7 +47,7 @@ Fork with one tool result changed
 
 - **Cheap forks.** Forking a 32,000-token session reprocesses none of the shared context. Branches share cache blocks and copy a block only when they first write to it.
 - **Exact replay.** A fork with nothing changed produces the same tokens as the original, even under load.
-- **Durability.** Every token is on disk before the client sees it. Killing the server loses no tokens it has already sent.
+- **Durability** (with `--data-dir`). Every token is on disk before the client sees it. Killing the server, or cutting its power, loses no tokens it has already sent. On macOS that takes `F_FULLFSYNC`, about 4 ms per step; `--sync fsync` is faster but survives only a killed process, not a power cut.
 - **No leaks from discarded branches.** A fork never sees text from a branch that was rewound.
 
 ## API

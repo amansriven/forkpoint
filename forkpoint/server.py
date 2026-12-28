@@ -1,6 +1,6 @@
 """HTTP API: sessions whose tokens stream as they are made.
 
-    uv run python -m forkpoint.server --device mps --dtype bfloat16
+    uv run python -m forkpoint.server --device mps --dtype bfloat16 --data-dir ~/forkpoint-data
 
 | Call | What it does |
 |---|---|
@@ -27,12 +27,21 @@ pool is short the idle ones are freed and rebuilt from the log on next use.
 The engine runs on one thread of its own, and only that thread touches the
 engine or appends to a session's log. HTTP handlers hand it jobs through a
 queue and receive tokens through per-request asyncio queues.
+
+With `--data-dir`, sessions survive a crash. Every change to a session goes to
+the token log (forkpoint/tokenlog.py), and whatever the engine thread has to
+say to a client waits in an outbox until the log's commit has returned: one
+sync per step, for all the sessions in it. On startup the log is replayed to
+rebuild the sessions. Full cache blocks are saved in the background
+(forkpoint/blockstore.py), so a session's first call after a restart loads its
+cache, and recomputes only what is missing.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import json
 import queue
 import threading
@@ -42,19 +51,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
+from forkpoint import tokenlog
+from forkpoint.blockstore import BlockStore, machine
 from forkpoint.scheduler import Engine, SamplingParams, common_prefix
+from forkpoint.tokenlog import LogFailed, Record, TokenLog
 
 
-class CreateSession(BaseModel):
-    prompt: str | None = None
-    prompt_ids: list[int] | None = None
+class Settings(BaseModel):
+    """A session's sampling settings."""
     seed: int = 0
     temperature: float = Field(0.0, ge=0.0)
     top_k: int = Field(0, ge=0)
     top_p: float = Field(1.0, gt=0.0, le=1.0)
+
+
+class CreateSession(Settings):
+    prompt: str | None = None
+    prompt_ids: list[int] | None = None
 
     @model_validator(mode="after")
     def one_prompt(self):
@@ -93,16 +109,45 @@ class Session:
     id: str
     tokens: list[int]
     prompt_len: int
-    settings: CreateSession
+    settings: Settings
     busy: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-class EngineThread:
-    """Owns the engine; nothing else touches it."""
+def recover(records: list[Record]) -> dict[str, Session]:
+    """The sessions a token log describes."""
+    sessions: dict[str, Session] = {}
+    for kind, meta, ids in records:
+        if kind == tokenlog.CREATE:
+            sessions[meta["id"]] = Session(meta["id"], ids, len(ids), Settings(**meta["settings"]))
+        elif kind == tokenlog.FORK:
+            tokens = sessions[meta["parent"]].tokens[: meta["at"]]
+            sessions[meta["id"]] = Session(meta["id"], tokens, meta["prompt_len"],
+                                           Settings(**meta["settings"]))
+        elif kind == tokenlog.APPEND:
+            sessions[meta["id"]].tokens.extend(ids)
+        elif kind == tokenlog.DELETE:
+            del sessions[meta["id"]]
+        elif kind == tokenlog.TOKENS:
+            for sid, token in zip(meta["ids"], ids, strict=True):
+                sessions[sid].tokens.append(token)
+        else:
+            raise tokenlog.LogCorrupt(f"unknown record type {kind!r}; was a newer version run here?")
+    return sessions
 
-    def __init__(self, engine: Engine) -> None:
-        self.engine = engine
+
+class EngineThread:
+    """Owns the engine, the sessions and the token log; nothing else changes them.
+
+    Everything it says to a handler goes through the outbox, which is emptied
+    only after the log's commit: no client hears of something a crash could undo."""
+
+    def __init__(self, engine: Engine, log: TokenLog | None = None) -> None:
+        self.engine, self.log = engine, log
+        self.sessions = recover(log.recovered) if log is not None else {}
+        if log is not None:
+            log.recovered = []
+        self._outbox: list[tuple[asyncio.AbstractEventLoop, tuple]] = []
         self.inbox: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._listeners: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Queue, Session]] = {}
@@ -115,9 +160,16 @@ class EngineThread:
         self._stop.set()
         self.inbox.put(None)
         self.thread.join(timeout=30)
+        if self.thread.is_alive():
+            return  # still in a step; leave its files open
+        if self.engine.store is not None:
+            self.engine.store.close()
+        if self.log is not None:
+            self.log.close()
 
     def call(self, fn) -> asyncio.Future:
-        """Run fn() on the engine thread between steps; the future gets its result."""
+        """Run fn() on the engine thread between steps; the future gets its
+        result once anything fn logged is durable."""
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
 
@@ -125,16 +177,16 @@ class EngineThread:
             try:
                 result = fn()
             except Exception as exc:
-                loop.call_soon_threadsafe(_settle, fut, None, exc)
+                self._outbox.append((loop, (_settle, fut, None, exc)))
             else:
-                loop.call_soon_threadsafe(_settle, fut, result, None)
+                self._outbox.append((loop, (_settle, fut, result, None)))
 
         self.inbox.put(job)
         return fut
 
     def submit(self, session: Session, params: SamplingParams, reuse: bool = False) -> asyncio.Queue:
-        """Continue a session. This thread appends each token to the session's
-        log before sending it, so a client that goes away loses nothing. The
+        """Continue a session. This thread logs each token before sending it,
+        so neither a crash nor a client that goes away loses any. The
         queue gets ("start", tokens reused from cache), ("token", id) items,
         then ("done", reason), or an exception.
 
@@ -154,10 +206,10 @@ class EngineThread:
                 req = e.add(tokens, params, cache_key=session.id)
             except Exception as exc:  # report it to the caller, keep serving
                 session.busy = False
-                loop.call_soon_threadsafe(out.put_nowait, exc)
+                self._outbox.append((loop, (out.put_nowait, exc)))
             else:
                 self._listeners[req.id] = (loop, out, session)
-                loop.call_soon_threadsafe(out.put_nowait, ("start", req.reused))
+                self._outbox.append((loop, (out.put_nowait, ("start", req.reused))))
 
         self.inbox.put(job)
         return out
@@ -171,32 +223,87 @@ class EngineThread:
 
         self.inbox.put(job)
 
+    # These run on the engine thread, in jobs given to call() or in the loop.
+
+    def record(self, kind: bytes, meta: dict, ids: list[int] = ()) -> None:
+        if self.log is not None:
+            self.log.add(kind, meta, ids)
+
+    def add_session(self, s: Session) -> None:
+        self.record(tokenlog.CREATE, {"id": s.id, "settings": s.settings.model_dump()}, s.tokens)
+        self.sessions[s.id] = s
+
+    def fork_session(self, src: Session, child: Session) -> int:
+        self.record(tokenlog.FORK, {"id": child.id, "parent": src.id, "at": len(child.tokens),
+                                    "prompt_len": child.prompt_len,
+                                    "settings": child.settings.model_dump()})
+        self.sessions[child.id] = child
+        return self.engine.fork_cache(src.id, child.id, len(child.tokens))
+
+    def append_tokens(self, s: Session, ids: list[int]) -> None:
+        self.record(tokenlog.APPEND, {"id": s.id}, ids)
+        s.tokens.extend(ids)
+
+    def delete_session(self, s: Session) -> None:
+        self.record(tokenlog.DELETE, {"id": s.id})
+        self.engine.drop_cache(s.id)
+        self.sessions.pop(s.id, None)
+
     def _send(self, rid: int, item) -> None:
         loop, out, s = self._listeners[rid]
-        if isinstance(item, tuple) and item[0] == "token":
-            s.tokens.append(item[1])
         if not (isinstance(item, tuple) and item[0] == "token"):
             s.busy = False
             del self._listeners[rid]
-        loop.call_soon_threadsafe(out.put_nowait, item)
+        self._outbox.append((loop, (out.put_nowait, item)))
+
+    def _publish(self) -> None:
+        """Make what was logged durable, then let the clients hear of it."""
+        if self.log is not None:
+            try:
+                self.log.commit()
+            except LogFailed as exc:
+                self._fail(exc)
+        self._flush()
+
+    def _flush(self) -> None:
+        for loop, (fn, *args) in self._outbox:
+            loop.call_soon_threadsafe(fn, *args)
+        self._outbox.clear()
+
+    def _fail(self, exc: LogFailed) -> None:
+        """The log can't be written, so memory is ahead of it. Answer everyone,
+        now and later, with the error; a restart returns to the logged state."""
+        failed = []
+        for loop, (fn, *args) in self._outbox:
+            args = (args[0], None, exc) if fn is _settle else (exc,)
+            failed.append((loop, (fn, *args)))
+        self._outbox = failed
+        for rid in list(self._listeners):
+            self._send(rid, exc)
+        self.engine.abort_all()
+
+    def _next_job(self, block: bool, timeout: float | None = None):
+        """A job, None to stop, or False if there is none."""
+        try:
+            return self.inbox.get(block=block, timeout=timeout)
+        except queue.Empty:
+            return False
 
     def _loop(self) -> None:
         e = self.engine
+        unsaved = False
         while not self._stop.is_set():
-            try:
-                # Block only when idle; otherwise take whatever has arrived.
-                item = self.inbox.get(block=not e.has_work)
-            except queue.Empty:
-                item = False
+            # Block only when idle; otherwise take whatever has arrived. With
+            # cache blocks still to save, look again soon.
+            item = self._next_job(block=not e.has_work, timeout=0.005 if unsaved else None)
             while item:
                 item()
-                try:
-                    item = self.inbox.get_nowait()
-                except queue.Empty:
-                    item = False
+                item = self._next_job(block=False)
+            self._publish()
             if item is None:
                 continue
             if not e.has_work:
+                unsaved = e.save_blocks()
                 continue
             try:
                 got = e.step()
@@ -204,11 +311,18 @@ class EngineThread:
                 for rid in list(self._listeners):
                     self._send(rid, exc)
                 e.abort_all()
+                self._flush()
                 continue
+            unsaved = True
+            if got:
+                self.record(tokenlog.TOKENS, {"ids": [self._listeners[r.id][2].id for r in got]},
+                            [r.output[-1] for r in got])
             for r in got:
-                self._send(r.id, ("token", r.output[-1]))
+                self._listeners[r.id][2].tokens.append(r.output[-1])
+                self._send(r.id, ("token", r.output[-1], r.digests[-1] if r.digests else None))
                 if r.finished:
                     self._send(r.id, ("done", r.finish_reason))
+            self._publish()
 
 
 def _settle(fut: asyncio.Future, result, exc) -> None:
@@ -221,11 +335,12 @@ def _settle(fut: asyncio.Future, result, exc) -> None:
 
 
 def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str | None = None,
-             model_name: str = "forkpoint") -> FastAPI:
+             model_name: str = "forkpoint", log: TokenLog | None = None) -> FastAPI:
     from forkpoint import openai_api
 
-    worker = EngineThread(engine)
-    sessions: dict[str, Session] = {}
+    worker = EngineThread(engine, log)
+    sessions = worker.sessions
+    vocab_size = engine.runner.model.cfg.vocab_size
 
     @asynccontextmanager
     async def lifespan(app):
@@ -234,6 +349,10 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
         worker.stop()
 
     app = FastAPI(title="forkpoint", lifespan=lifespan)
+
+    @app.exception_handler(LogFailed)
+    async def log_failed(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     def get(sid: str) -> Session:
         s = sessions.get(sid)
@@ -244,15 +363,22 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
     def text_of(ids: list[int]) -> str:
         return tokenizer.decode(ids, skip_special_tokens=False)
 
+    def ids_of(text: str | None, ids: list[int] | None) -> list[int]:
+        if ids is None:
+            return tokenizer.encode(text, add_special_tokens=False).ids
+        if any(not 0 <= t < vocab_size for t in ids):
+            raise HTTPException(422, f"token ids must be from 0 to {vocab_size - 1}")
+        return ids
+
     @app.post("/sessions")
-    def create(body: CreateSession):
-        ids = body.prompt_ids if body.prompt_ids is not None else \
-            tokenizer.encode(body.prompt, add_special_tokens=False).ids
+    async def create(body: CreateSession):
+        ids = ids_of(body.prompt, body.prompt_ids)
         if not ids:
             raise HTTPException(422, "the prompt has no tokens")
-        s = Session(uuid.uuid4().hex[:12], list(ids), len(ids), body)
-        sessions[s.id] = s
-        return {"id": s.id, "num_tokens": len(s.tokens)}
+        s, durable = new_session(ids, seed=body.seed, temperature=body.temperature,
+                                 top_k=body.top_k, top_p=body.top_p)
+        await durable
+        return {"id": s.id, "num_tokens": len(ids)}
 
     @app.get("/sessions/{sid}")
     async def show(sid: str):
@@ -269,14 +395,14 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
         overrides = body.model_dump(exclude={"at"}, exclude_none=True)
 
         def do():
+            if src.id not in sessions:
+                raise HTTPException(404, f"no session {sid}")
             at = len(src.tokens) if body.at is None else body.at
             if at > len(src.tokens):
                 raise HTTPException(422, f"at={at} is past the session's {len(src.tokens)} tokens")
             child = Session(uuid.uuid4().hex[:12], src.tokens[:at], min(src.prompt_len, at),
                             src.settings.model_copy(update=overrides))
-            shared = engine.fork_cache(src.id, child.id, at)
-            sessions[child.id] = child
-            return child, shared
+            return child, worker.fork_session(src, child)
 
         child, shared = await worker.call(do)
         return {"id": child.id, "parent": src.id, "num_tokens": len(child.tokens),
@@ -285,14 +411,13 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
     @app.post("/sessions/{sid}/append")
     async def append(sid: str, body: Append):
         s = get(sid)
-        ids = body.ids if body.ids is not None else \
-            tokenizer.encode(body.text, add_special_tokens=False).ids
+        ids = ids_of(body.text, body.ids)
         with s.lock:
             if s.busy:
                 raise HTTPException(409, "this session is generating")
             s.busy = True
         try:
-            await worker.call(lambda: s.tokens.extend(ids))
+            await worker.call(lambda: worker.append_tokens(s, ids))
         finally:
             s.busy = False
         return {"id": s.id, "num_tokens": len(s.tokens), "appended": len(ids)}
@@ -305,11 +430,7 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
                 raise HTTPException(409, "this session is generating")
             s.busy = True  # stays set: the session is going away
 
-        def do():
-            engine.drop_cache(s.id)
-            sessions.pop(s.id, None)
-
-        await worker.call(do)
+        await worker.call(lambda: worker.delete_session(s))
         return {"id": s.id, "deleted": True}
 
     @app.get("/stats")
@@ -319,7 +440,9 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
             return {"blocks_total": a.num_blocks, "blocks_used": a.num_blocks - a.num_free,
                     "block_size": engine.pool.block_size, "parked_caches": len(engine.cache),
                     "tokens_run": engine.tokens_run, "evictions": engine.evictions,
-                    "sessions": len(sessions)}
+                    "sessions": len(sessions), "tokens_restored": engine.tokens_restored,
+                    "log_commits": log.commits if log is not None else None,
+                    "block_store": engine.store.stats() if engine.store is not None else None}
         return await worker.call(do)
 
     @app.post("/sessions/{sid}/generate")
@@ -353,7 +476,7 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
                 if isinstance(item, Exception):
                     yield f"event: error\ndata: {json.dumps({'error': str(item)})}\n\n"
                     return
-                kind, value = item
+                kind, value, *digest = item
                 if kind == "start":
                     continue
                 if kind == "token":
@@ -363,7 +486,10 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
                     piece = "" if text.endswith("\ufffd") else text[len(sent_text):]
                     if piece:
                         sent_text = text
-                    yield f"data: {json.dumps({'token': value, 'text': piece})}\n\n"
+                    event = {"token": value, "text": piece}
+                    if digest[0] is not None:
+                        event["digest"] = digest[0]
+                    yield f"data: {json.dumps(event)}\n\n"
                 else:
                     tail = text_of(new)[len(sent_text):]
                     yield ("event: done\ndata: " + json.dumps(
@@ -372,20 +498,21 @@ def make_app(engine: Engine, tokenizer, stop_ids: set[int], chat_template: str |
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
-    def new_session(ids: list[int], **settings) -> Session:
-        s = Session(uuid.uuid4().hex[:12], list(ids), len(ids),
-                    CreateSession(prompt_ids=list(ids), **settings))
-        sessions[s.id] = s
-        return s
+    def new_session(ids: list[int], **settings) -> tuple[Session, asyncio.Future]:
+        """A session, and a future that is done when it is durable. Jobs run in
+        order, so it can be submitted at once; its id mustn't be sent before."""
+        s = Session(uuid.uuid4().hex[:12], list(ids), len(ids), Settings(**settings))
+        return s, worker.call(lambda: worker.add_session(s))
 
     openai_api.add_routes(
-        app, worker=worker, engine=engine, sessions=sessions, new_session=new_session,
+        app, worker=worker, new_session=new_session,
         tokenizer=tokenizer, stop_ids=stop_ids, model_name=model_name,
         template=openai_api.ChatTemplate(chat_template) if chat_template else None)
     return app
 
 
-def load(model_name: str, revision: str | None, device: str, dtype: str, num_blocks: int):
+def load(model_name: str, revision: str | None, device: str, dtype: str, num_blocks: int,
+         **engine_kw):
     import torch
     from huggingface_hub import snapshot_download
     from tokenizers import Tokenizer
@@ -401,10 +528,40 @@ def load(model_name: str, revision: str | None, device: str, dtype: str, num_blo
     stop_ids = set(eos if isinstance(eos, list) else [eos])
     tok_cfg = path / "tokenizer_config.json"
     template = json.loads(tok_cfg.read_text()).get("chat_template") if tok_cfg.exists() else None
-    return Engine(model, num_blocks=num_blocks), tokenizer, stop_ids, template
+    return Engine(model, num_blocks=num_blocks, **engine_kw), tokenizer, stop_ids, template
 
 
-def main() -> None:
+def open_data_dir(path: Path, engine: Engine, belongs_to: dict, sync: str = "full",
+                  save_blocks: bool = True, max_block_bytes: int = 32 << 30) -> TokenLog:
+    """Open a data directory for this engine: the token log, which is returned,
+    and the saved cache blocks, which the engine will use.
+
+    belongs_to says what the tokens and blocks were made with (model, revision,
+    dtype, device). The directory is locked for as long as the process lives;
+    a killed server's lock goes with it."""
+    path = Path(path)
+    if not path.is_dir():
+        path.mkdir(parents=True)
+        tokenlog.sync_dir(path.parent, tokenlog.SYNCS[sync])
+    lock = open(path / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise RuntimeError(f"another server is using {path}") from None
+    try:
+        log = TokenLog(path / "tokens.log", belongs_to, sync, lock)
+    except BaseException:
+        lock.close()
+        raise
+    if save_blocks:
+        engine.store = BlockStore(path / "blocks", {
+            **belongs_to, "block_size": engine.pool.block_size, "rows": engine.runner.rows,
+            "key_tile": engine.runner.key_tile, **machine()}, max_bytes=max_block_bytes)
+    return log
+
+
+def arguments() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--model", default="Qwen/Qwen3-0.6B")
     ap.add_argument("--revision", default="c1899de289a04d12100db370d81485cdf75e47ca")
@@ -413,15 +570,37 @@ def main() -> None:
     ap.add_argument("--num-blocks", type=int, default=2048)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
-    args = ap.parse_args()
+    ap.add_argument("--data-dir", type=Path, help="keep sessions here, so they survive a crash "
+                    "(default: in memory only)")
+    ap.add_argument("--sync", choices=sorted(tokenlog.SYNCS), default="full",
+                    help="full (default) reaches stable storage; fsync is faster, but on macOS a "
+                    "power cut can lose tokens that were already sent")
+    ap.add_argument("--no-block-store", action="store_true",
+                    help="don't save cache blocks; a restart recomputes them")
+    ap.add_argument("--max-block-gib", type=float, default=32,
+                    help="delete the least recently used saved blocks above this size")
+    ap.add_argument("--digests", action="store_true",
+                    help="send a hash of each token's logits with it, to check runs bit for bit")
+    return ap
+
+
+def main(args: argparse.Namespace) -> None:
     import uvicorn
 
     engine, tokenizer, stop_ids, template = load(
-        args.model, args.revision, args.device, args.dtype, args.num_blocks)
-    uvicorn.run(make_app(engine, tokenizer, stop_ids, template, model_name=args.model),
+        args.model, args.revision, args.device, args.dtype, args.num_blocks,
+        record_digests=args.digests)
+    log = None
+    if args.data_dir is None:
+        print("no --data-dir: sessions are kept in memory and won't survive a restart", flush=True)
+    else:
+        log = open_data_dir(
+            args.data_dir, engine, {"model": args.model, "revision": args.revision,
+                                    "dtype": args.dtype, "device": args.device},
+            args.sync, not args.no_block_store, int(args.max_block_gib * 2**30))
+    uvicorn.run(make_app(engine, tokenizer, stop_ids, template, model_name=args.model, log=log),
                 host=args.host, port=args.port)
 
 
 if __name__ == "__main__":
-    main()
-
+    main(arguments().parse_args())
